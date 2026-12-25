@@ -1,0 +1,3085 @@
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local RunService = game:GetService("RunService")
+
+local LastTradePartner = nil
+
+local function FormatValue(v)
+	if v == nil then return "?" end
+	if type(v) == "number" then
+		local s = tostring(math.floor(v))
+		local k
+		repeat s, k = string.gsub(s, "^(-?%d+)(%d%d%d)", "%1,%2") until k == 0
+		return s
+	end
+	return tostring(v)
+end
+
+setthreadidentity(2)
+local ProfileData = require(game.ReplicatedStorage.Modules.ProfileData)
+local InventoryModule = require(game.ReplicatedStorage.Modules.InventoryModule)
+local ItemModule = require(game.ReplicatedStorage.Modules.ItemModule)
+local Sync = require(game.ReplicatedStorage.Database.Sync)
+local ItemPopupService = require(game.ReplicatedStorage.ClientServices.ItemPopupService)
+setthreadidentity(8)
+
+local TradeRemotes = game.ReplicatedStorage.Trade
+
+local TradeGUI = game.Players.LocalPlayer.PlayerGui.TradeGUI
+local TheirOffer = TradeGUI.Container.Trade.TheirOffer
+local YourOffer = TradeGUI.Container.Trade.YourOffer
+
+local SearchTextSignal
+local TradeInventory
+
+local functions = {}
+
+local Config = {
+	["item"] = "",
+	["in_trade"] = false,
+	["player2"] = nil
+}
+
+-- ============================================================
+--  Untradable weapon filter
+-- ============================================================
+
+local UntradableRarities = { Unique = true }
+local UntradableRarityExceptions = { corrupt = true }
+
+local UntradableFamilies = {
+	"reaver",
+	"gingerscythe",
+	"icecrusher",
+	"synthwave",
+}
+
+local EvoPrefixes = {
+	Blue = true, Bronze = true, Silver = true, Gold = true,
+	Platinum = true, Diamond = true, Emerald = true, Ruby = true,
+	Obsidian = true, Crystal = true,
+}
+
+local function _isEvoWeapon(name, data)
+	if type(data) == "table" then
+		if data.Evo == true or data.Evolution == true then return true end
+		if data.IsEvo == true or data.EvoTier ~= nil then return true end
+		if type(data.MaxStack) == "number" and data.MaxStack <= 1 then return true end
+		if type(data.MaxAmount) == "number" and data.MaxAmount <= 1 then return true end
+	end
+	if name then
+		local firstWord = string.match(tostring(name), "^(%S+)")
+		if firstWord and EvoPrefixes[firstWord] then return true end
+	end
+	return false
+end
+
+local function _isTradable(data)
+	if type(data) ~= "table" then return false end
+	if data.Tradable == false then return false end
+	if data.CanTrade == false then return false end
+	if data.Untradable == true then return false end
+	if data.NonTradable == true then return false end
+	if data.Locked == true then return false end
+	return true
+end
+
+local function _blockKey(s)
+	return (string.gsub(string.lower(tostring(s or "")), "[^%a%d]", ""))
+end
+
+local function WeaponBlockReason(name, rarity, data)
+	local flat = _blockKey(name)
+
+	if flat == "" or string.find(tostring(name or ""), "?", 1, true) then
+		return "unreleased placeholder"
+	end
+
+	for _, family in ipairs(UntradableFamilies) do
+		if string.find(flat, family, 1, true) then
+			return "Evo gamepass weapon (untradable at every stage)"
+		end
+	end
+
+	if UntradableRarities[rarity] and not UntradableRarityExceptions[flat] then
+		return "untradable " .. tostring(rarity)
+	end
+
+	if not _isTradable(data) then
+		return "flagged untradable by the game data"
+	end
+
+	if _isEvoWeapon(name, data) then
+		return "Evo / leaderboard variant"
+	end
+
+	return nil
+end
+
+local BlockedWeaponKeys = {}
+
+local WeaponCatalog = {}
+local WeaponByKey = {}
+local WeaponByName = {}
+local RareWeaponKeys = {}
+local RareRarities = { Godly = true, Ancient = true, Unique = true, Chroma = true, Legendary = true, Classic = true }
+do
+	local source = Sync.Weapons or Sync.Item
+	local blockedCount = 0
+	for key, data in pairs(source) do
+		if type(data) == "table"
+		   and (data.ItemType == "Knife" or data.ItemType == "Gun") then
+			local rarity = data.Rarity or "Common"
+			local isChroma = data.Chroma == true
+			local name = data.ItemName or key
+
+			local blockReason = WeaponBlockReason(name, rarity, data)
+			if blockReason then
+				BlockedWeaponKeys[key] = blockReason
+				blockedCount = blockedCount + 1
+				print(("[mm2run/filter] [x] %s (%s) -- %s"):format(name, rarity, blockReason))
+			else
+				local effectiveRarity = isChroma and "Chroma" or rarity
+				local entry = {
+					key = key,
+					name = name,
+					rarity = effectiveRarity,
+					type = data.ItemType,
+					chroma = isChroma,
+				}
+				table.insert(WeaponCatalog, entry)
+				WeaponByKey[key] = entry
+				WeaponByName[string.lower(entry.name)] = entry
+				if RareRarities[effectiveRarity] then
+					table.insert(RareWeaponKeys, key)
+				end
+			end
+		end
+	end
+	print(("[mm2run/filter] %d weapons spawnable, %d untradable weapons removed"):format(#WeaponCatalog, blockedCount))
+	local rarityOrder = {
+		Chroma = 1, Godly = 2, Ancient = 3, Unique = 4, Legendary = 5, Classic = 6,
+		Vintage = 7, Rare = 8, Uncommon = 9, Common = 10,
+	}
+	table.sort(WeaponCatalog, function(a, b)
+		local ra = rarityOrder[a.rarity] or 99
+		local rb = rarityOrder[b.rarity] or 99
+		if ra ~= rb then return ra < rb end
+		if a.type ~= b.type then return a.type < b.type end
+		return a.name < b.name
+	end)
+end
+
+local function _ownedEntry(k, v)
+	if type(k) == "number" then
+		if type(v) == "string" then return v, 1 end
+		if type(v) == "table" then
+			return (v.Name or v.ItemName or v.Key or v.Id), (tonumber(v.Amount) or 1)
+		end
+		return nil, 0
+	end
+	if type(v) == "number" then return k, v end
+	if type(v) == "table" then return k, (tonumber(v.Amount) or 1) end
+	return k, 1
+end
+
+local function PurgeBlockedFromInventory()
+	local removed = 0
+	pcall(function()
+		local owned = ProfileData.Weapons and ProfileData.Weapons.Owned
+		if type(owned) ~= "table" then return end
+
+		local kill = {}
+		print("[mm2run/filter] ----- owned weapons -----")
+		for k, v in pairs(owned) do
+			local itemKey, amount = _ownedEntry(k, v)
+			if itemKey then
+				local data = Sync.Weapons and Sync.Weapons[itemKey]
+				local displayName = (type(data) == "table" and data.ItemName) or tostring(itemKey)
+				local rarity = (type(data) == "table" and (data.Rarity or "Common")) or "?"
+
+				local reason
+				if type(data) ~= "table" then
+					reason = "no entry in the weapon database (renders as ???)"
+				else
+					reason = WeaponBlockReason(displayName, data.Rarity or "Common", data)
+				end
+
+				print(("[mm2run/filter]   %s %s x%s (%s)%s"):format(
+					reason and "[x]" or "[ ]", displayName, tostring(amount), rarity,
+					reason and ("  <- " .. reason) or ""))
+
+				if reason then
+					table.insert(kill, { k = k, name = displayName, reason = reason })
+				end
+			end
+		end
+
+		for _, item in ipairs(kill) do
+			owned[item.k] = nil
+			removed = removed + 1
+		end
+		print(("[mm2run/filter] ----- removed %d untradable weapon(s) from the inventory -----"):format(removed))
+	end)
+
+	if removed > 0 then
+		pcall(function()
+			game.ReplicatedStorage.Remotes.Inventory.InventoryDataChanged:Fire()
+		end)
+	end
+	return removed
+end
+
+local function CheckForItem(ItemName, Type)
+	local Owned = ProfileData[Type].Owned
+	for Index, Value in pairs(Owned) do
+		if Index == ItemName then
+			return true, Value
+		end
+		if Value == ItemName then
+			return true, 1
+		end
+	end
+	return false
+end
+
+local v18 = {}
+local function v22(v19)
+	for _, v21 in pairs(v19:GetChildren()) do
+		if v21:IsA("Frame") then
+			v21.Visible = false
+			if v18[v21] then
+				v18[v21]:Disconnect()
+				v18[v21] = nil
+			end
+		end
+	end
+end
+
+local TradeTable = {
+	["LastOffer"] = os.time(),
+	["Locked"] = false,
+	["Player1"] = {
+		["Player"] = game.Players.LocalPlayer,
+		["Accepted"] = false,
+		["Offer"] = {}
+	},
+	["Player2"] = {
+		["Player"] = "m0_3a",
+		["Accepted"] = false,
+		["Offer"] = {}
+	},
+}
+
+local function SpawnItem(ItemName, Amount, ItemType)
+	Amount = Amount or 1
+	ItemType = ItemType or "Weapons"
+	if ItemType == "Weapons" and BlockedWeaponKeys[ItemName] then
+		warn(("[mm2run/filter] refused to spawn %s -- %s"):format(tostring(ItemName), BlockedWeaponKeys[ItemName]))
+		return
+	end
+	pcall(function()
+		if ProfileData[ItemType].Owned[ItemName] == nil then
+			ProfileData[ItemType].Owned[ItemName] = Amount
+		else
+			ProfileData[ItemType].Owned[ItemName] = ProfileData[ItemType].Owned[ItemName] + Amount
+		end
+		game.ReplicatedStorage.Remotes.Inventory.InventoryDataChanged:Fire()
+	end)
+end
+
+local function GiveItem(ItemName, Amount, ItemType)
+	pcall(function()
+		if ProfileData[ItemType].Owned[ItemName] == nil then
+			ProfileData[ItemType].Owned[ItemName] = Amount
+		else
+			ProfileData[ItemType].Owned[ItemName] = ProfileData[ItemType].Owned[ItemName] + Amount
+		end
+		ItemPopupService.ItemReceived:Fire(ItemName, ItemType)
+		game.ReplicatedStorage.Remotes.Inventory.InventoryDataChanged:Fire()
+	end)
+end
+
+local function RemoveItem(ItemName, Amount, ItemType)
+	pcall(function()
+		local owned = ProfileData[ItemType].Owned[ItemName]
+		if not owned then
+			print("doesn't have the item")
+			return
+		end
+		if owned - Amount > 0 then
+			ProfileData[ItemType].Owned[ItemName] = owned - Amount
+		else
+			ProfileData[ItemType].Owned[ItemName] = nil
+		end
+		game.ReplicatedStorage.Remotes.Inventory.InventoryDataChanged:Fire()
+	end)
+end
+
+local function AcceptTrade()
+	if not TradeTable then return end
+
+	if TradeTable["Player1"]["Accepted"] == true and TradeTable["Player2"]["Accepted"] == true then
+		TradeTable["Locked"] = true
+		task.wait(0.2)
+
+		if TradeTable["Player1"]["Offer"] and next(TradeTable["Player1"]["Offer"]) ~= nil then
+			for _, item in pairs(TradeTable["Player1"]["Offer"]) do
+				local itemName = item[1]
+				local amount = item[2]
+				local itemType = item[3]
+				pcall(function()
+					RemoveItem(itemName, amount, itemType)
+				end)
+			end
+		end
+
+		if TradeTable["Player2"]["Offer"] and next(TradeTable["Player2"]["Offer"]) ~= nil then
+			for _, item in pairs(TradeTable["Player2"]["Offer"]) do
+				local itemName = item[1]
+				local amount = item[2]
+				local itemType = item[3]
+				pcall(function()
+					GiveItem(itemName, amount, itemType)
+				end)
+				pcall(function()
+					_G.NewItem(itemName, "You Got...", nil, itemType, amount)
+				end)
+			end
+		end
+
+		pcall(function()
+			TradeGUI.Enabled = false
+		end)
+
+		local partner = "m0_3a"
+		if TradeTable.Player2 and TradeTable.Player2.Player then
+			partner = TradeTable.Player2.Player
+		end
+
+		if partner and partner ~= "" and partner ~= "m0_3a" then
+			LastTradePartner = partner
+			pcall(function()
+				if PartnerUserBox then
+					PartnerUserBox.Text = partner
+				end
+			end)
+		end
+
+		TradeTable = {
+			["LastOffer"] = os.time(),
+			["Locked"] = false,
+			["Player1"] = {
+				["Player"] = game.Players.LocalPlayer,
+				["Accepted"] = false,
+				["Offer"] = {}
+			},
+			["Player2"] = {
+				["Player"] = partner,
+				["Accepted"] = false,
+				["Offer"] = {}
+			},
+		}
+		Config.in_trade = false
+	end
+end
+
+local v84 = false
+
+local function OfferItemLocalPlayer(ItemName,ItemType)
+	if not TradeTable then return end
+	if TradeTable["Locked"] == true then
+		return
+	end
+	local AlreadyOffered = 0
+	for _,Item in pairs(TradeTable["Player1"]["Offer"]) do
+		if Item[1] == ItemName and Item[3] == ItemType then
+			AlreadyOffered = Item[2]
+		end
+	end
+
+	local HasItem,Amount = CheckForItem(ItemName,ItemType)
+	if HasItem and Amount-AlreadyOffered > 0 then
+		if AlreadyOffered == 0 then
+			if #TradeTable["Player1"]["Offer"] < 4 then
+				table.insert(TradeTable["Player1"]["Offer"], {ItemName,1,ItemType})
+			end
+		else
+			for Index,Item in pairs(TradeTable["Player1"]["Offer"]) do
+				if Item[1] == ItemName then
+					TradeTable["Player1"]["Offer"][Index][2] = TradeTable["Player1"]["Offer"][Index][2] + 1
+					break
+				end
+			end
+		end
+	end
+
+	TradeTable["LastOffer"] = os.time()
+	TradeTable["Player1"]["Accepted"] = false
+	TradeTable["Player2"]["Accepted"] = false
+
+	pcall(function()
+		functions.UpdateTrade()
+	end)
+end
+
+local function RemoveItemLocalPlayer(ItemName, ItemType)
+	if not TradeTable then return end
+	if TradeTable["Locked"] == true then
+		return
+	end
+
+	if TradeTable["Player1"]["Accepted"] then
+		return
+	end
+	TradeTable["LastOffer"] = os.time()
+	TradeTable["Player1"]["Accepted"] = false
+	TradeTable["Player2"]["Accepted"] = false
+	for Index,Item in pairs(TradeTable["Player1"]["Offer"]) do
+		if Item[1] == ItemName and Item[3] == ItemType then
+			TradeTable["Player1"]["Offer"][Index][2] = TradeTable["Player1"]["Offer"][Index][2] - 1
+			if TradeTable["Player1"]["Offer"][Index][2] <= 0 then
+				table.remove(TradeTable["Player1"]["Offer"],Index)
+			end
+			break
+		end
+	end
+	pcall(function()
+		functions.UpdateTrade()
+	end)
+end
+
+local function FindItemInDatabase(itemName, itemType)
+	if not Sync[itemType] then return nil end
+
+	if Sync[itemType][itemName] then
+		return itemName, Sync[itemType][itemName]
+	end
+
+	return nil, nil
+end
+
+local function OfferItemAnotherPlayer(ItemName, ItemType)
+
+	if not ItemName or ItemName == "" then
+		return false
+	end
+
+	if not TradeTable then
+		return false
+	end
+
+	if TradeTable["Locked"] == true then
+		return false
+	end
+
+	if #TradeTable["Player2"]["Offer"] >= 4 then
+
+		local foundExisting = false
+		for _, Item in pairs(TradeTable["Player2"]["Offer"]) do
+			if Item[1] == ItemName and Item[3] == ItemType then
+				foundExisting = true
+				break
+			end
+		end
+		if not foundExisting then
+			return false
+		end
+	end
+
+	local AlreadyOffered = 0
+	for _, Item in pairs(TradeTable["Player2"]["Offer"]) do
+		if Item[1] == ItemName and Item[3] == ItemType then
+			AlreadyOffered = Item[2]
+		end
+	end
+
+	if AlreadyOffered == 0 then
+
+		table.insert(TradeTable["Player2"]["Offer"], {ItemName, 1, ItemType})
+	else
+
+		for Index, Item in pairs(TradeTable["Player2"]["Offer"]) do
+			if Item[1] == ItemName and Item[3] == ItemType then
+				TradeTable["Player2"]["Offer"][Index][2] = TradeTable["Player2"]["Offer"][Index][2] + 1
+				break
+			end
+		end
+	end
+
+	TradeTable["LastOffer"] = os.time()
+	TradeTable["Player1"]["Accepted"] = false
+	TradeTable["Player2"]["Accepted"] = false
+
+	pcall(function()
+		functions.UpdateTrade()
+	end)
+
+	return true
+end
+
+local function RemoveItemAnotherPlayer()
+	if not TradeTable then return end
+	if not TradeTable["Player2"] then return end
+	if not TradeTable["Player2"]["Offer"] then return end
+
+	if #TradeTable["Player2"]["Offer"] > 0 then
+		if TradeTable["Player2"]["Accepted"] then
+			return
+		end
+
+		local LastIndex = #TradeTable["Player2"]["Offer"]
+
+		TradeTable["Player2"]["Offer"][LastIndex][2] = TradeTable["Player2"]["Offer"][LastIndex][2] - 1
+		if TradeTable["Player2"]["Offer"][LastIndex][2] <= 0 then
+			table.remove(TradeTable["Player2"]["Offer"], LastIndex)
+		end
+
+		TradeTable["LastOffer"] = os.time()
+		TradeTable["Player1"]["Accepted"] = false
+		TradeTable["Player2"]["Accepted"] = false
+
+		pcall(function()
+			functions.UpdateTrade()
+		end)
+	end
+end
+
+local function v34(v23, v24)
+	for v25, v26 in v24 do
+		local ItemID = v26[1] or v26.ItemID
+		local Amount = v26[2] or v26.Amount
+		local ItemType = v26[3] or v26.ItemType
+
+		local v33 = v23.Container["NewItem" .. v25]
+		if not v33 then continue end
+
+		local success = pcall(function()
+			if Sync[ItemType] and Sync[ItemType][ItemID] then
+				local v30 = {}
+				for v31, v32 in pairs(Sync[ItemType][ItemID]) do
+					v30[v31] = v32
+				end
+				v30.DataType = ItemType
+				v30.Amount = Amount
+				ItemModule.DisplayItem(v33, v30)
+			end
+		end)
+
+		pcall(function()
+			if v18[v33] then
+				v18[v33]:Disconnect()
+			end
+			if v33.Container and v33.Container:FindFirstChild("ActionButton") then
+				v18[v33] = v33.Container.ActionButton.MouseButton1Click:Connect(function()
+					RemoveItemLocalPlayer(ItemID, ItemType)
+				end)
+			end
+		end)
+
+		v33.Visible = true
+	end
+end
+
+local v85 = 6
+local function ResetCooldown(arg1)
+	if arg1 then
+		TradeGUI.Container.Trade.Actions.Accept.Cooldown.Visible = false
+		v85 = 0
+		v84 = false
+		return
+	else
+		TradeGUI.Container.Trade.Actions.Accept.Cooldown.Visible = true
+		v85 = 6
+		TradeGUI.Container.Trade.Actions.Accept.Cooldown.Title.Text = " Please wait (" .. v85 .. ") before accepting."
+		if not v84 then
+			TradeGUI.Container.Trade.Actions.Accept.Cooldown.Visible = true
+			v84 = true
+			repeat
+				wait(1)
+				v85 = v85 - 1
+				TradeGUI.Container.Trade.Actions.Accept.Cooldown.Title.Text = " Please wait (" .. v85 .. ") before accepting."
+			until v85 <= 0
+			v84 = false
+			TradeGUI.Container.Trade.Actions.Accept.Cooldown.Visible = false
+			return
+		else
+			v85 = 6
+			return
+		end
+	end
+end
+
+local function UpdateTradeInventory()
+	pcall(function()
+		if not TradeInventory or not TradeInventory.Data then return end
+		local l_Offer_2 = TradeTable["Player1"].Offer
+		for v63, v64 in pairs(TradeInventory.Data) do
+			for _, v66 in pairs(v64) do
+				for v67, v68 in pairs(v66) do
+					local l_Frame_0 = v68.Frame
+					local l_Amount_0 = v68.Amount
+					for _, v72 in pairs(l_Offer_2) do
+						local v73 = v72[1] or v72.ItemID
+						local v74 = v72[2] or v72.Amount
+						local v75 = v72[3] or v72.ItemType
+						if v73 == v67 and v75 == v63 then
+							l_Amount_0 = l_Amount_0 - v74
+						end
+					end
+					if l_Amount_0 == 1 then
+						l_Frame_0.Container.Amount.Text = ""
+						l_Frame_0.Visible = true
+					elseif l_Amount_0 > 1 then
+						l_Frame_0.Container.Amount.Text = "x" .. l_Amount_0
+						l_Frame_0.Visible = true
+					elseif l_Amount_0 < 1 then
+						l_Frame_0.Visible = false
+					end
+				end
+			end
+		end
+	end)
+end
+
+local v35 = "Accept"
+functions.UpdateTrade = function()
+	pcall(function()
+		local Offer1 = TradeTable.Player1.Offer
+		local Offer2 = TradeTable.Player2.Offer
+
+		v22(YourOffer.Container)
+		v22(TheirOffer.Container)
+
+		v34(YourOffer, Offer1)
+		v34(TheirOffer, Offer2)
+
+		v35 = "Accept"
+
+		TradeGUI.Container.Trade.Actions.Accept.Confirm.Visible = false
+		TradeGUI.Container.Trade.Actions.Accept.Cancel.Visible = false
+		YourOffer.Accepted.Visible = false
+		TheirOffer.Accepted.Visible = false
+
+		local l_AddItem_0 = TradeGUI.Container.Trade.Actions.Accept.AddItem
+		local v44 = false
+		if #Offer1 < 1 then
+			v44 = #Offer2 < 1
+		end
+		l_AddItem_0.Visible = v44
+		UpdateTradeInventory()
+		l_AddItem_0 = ResetCooldown
+		v44 = false
+		if #Offer1 < 1 then
+			v44 = #Offer2 < 1
+		end
+		l_AddItem_0(v44)
+	end)
+end
+
+function DeclineTrade()
+	pcall(function()
+		TradeGUI.Enabled = false
+	end)
+
+	local partner = "m0_3a"
+	if TradeTable and TradeTable.Player2 and TradeTable.Player2.Player then
+		partner = TradeTable.Player2.Player
+	end
+
+	TradeTable = {
+		["LastOffer"] = os.time(),
+		["Locked"] = false,
+		["Player1"] = {
+			["Player"] = game.Players.LocalPlayer,
+			["Accepted"] = false,
+			["Offer"] = {}
+		},
+		["Player2"] = {
+			["Player"] = partner,
+			["Accepted"] = false,
+			["Offer"] = {}
+		},
+	}
+	Config.in_trade = false
+
+	pcall(function()
+		UnConnections()
+	end)
+end
+
+local v87 = time()
+
+local Connections = {}
+
+function SetupConnections(v76)
+	pcall(function()
+		if v76 and v76.Data then
+			for v77, v78 in pairs(v76.Data) do
+				for _, v80 in pairs(v78) do
+					for v81, v82 in pairs(v80) do
+						local l_Frame_1 = v82.Frame
+						if l_Frame_1 then
+							Connections.Connection0 = l_Frame_1.Container.ActionButton.MouseButton1Click:Connect(function()
+								OfferItemLocalPlayer(v81, v77)
+							end)
+						end
+					end
+				end
+			end
+		end
+	end)
+
+	pcall(function()
+		Connections.Connection1 = TradeGUI.Container.Trade.Actions.Accept.ActionButton.MouseButton1Click:connect(function()
+			if v85 <= 0 and v35 == "Accept" then
+				v35 = "Confirm"
+				v87 = time()
+				TradeGUI.Container.Trade.Actions.Accept.Confirm.Visible = true
+			end
+		end)
+	end)
+
+	pcall(function()
+		Connections.Connection2 = TradeGUI.Container.Trade.Actions.Accept.Confirm.ActionButton.MouseButton1Click:connect(function()
+			if v85 <= 0 and time() - v87 >= 0.4 and v35 == "Confirm" then
+				v35 = "Waiting"
+				YourOffer.Accepted.Visible = true
+				TradeGUI.Container.Trade.Actions.Accept.Cancel.Visible = true
+				TradeTable["Player1"]["Accepted"] = true
+				AcceptTrade()
+			end
+		end)
+	end)
+
+	pcall(function()
+		Connections.Connection3 = TradeGUI.Container.Trade.Actions.Accept.Cancel.ActionButton.MouseButton1Click:connect(function()
+			TradeTable["LastOffer"] = os.time()
+			TradeTable["Player1"]["Accepted"] = false
+			TradeTable["Player2"]["Accepted"] = false
+			pcall(function() functions.UpdateTrade() end)
+		end)
+	end)
+
+	pcall(function()
+		Connections.Connection4 = TradeGUI.Container.Trade.Actions.Decline.ActionButton.MouseButton1Click:connect(function()
+			DeclineTrade()
+		end)
+	end)
+end
+
+function UnConnections()
+	pcall(function()
+		for i,v in pairs(Connections) do
+			v:disconnect()
+		end
+	end)
+end
+
+function StartTrade()
+	if Config.in_trade == true then
+		return
+	end
+	Config.in_trade = true
+
+	PurgeBlockedFromInventory()
+
+	pcall(function()
+		for _, v49 in pairs({"Weapons", "Pets"}) do
+			for v50, _ in pairs(InventoryModule.CreateBlankTradeInventoryTable()[v49]) do
+				TradeGUI.Container.Items.Main:FindFirstChild(v49).Items.Container:FindFirstChild(v50).Container:ClearAllChildren()
+			end
+		end
+	end)
+
+	pcall(function()
+		TradeInventory = InventoryModule.GenerateInventory(TradeGUI.Container.Items, ProfileData, "Trading")
+	end)
+
+	pcall(function()
+		UnConnections()
+	end)
+
+	pcall(function()
+		if TradeInventory then
+			SetupConnections(TradeInventory)
+		end
+	end)
+
+	pcall(function()
+		functions.UpdateTrade(TradeTable)
+	end)
+
+	pcall(function()
+		TheirOffer.Username.Text = "(" .. tostring(TradeTable.Player2.Player) .. ")"
+	end)
+
+	TradeGUI.Enabled = true
+
+	pcall(function()
+		if SearchTextSignal then
+			SearchTextSignal:disconnect()
+		end
+		local SearchText = TradeGUI.Container.Items.Tabs.Search.Container.SearchText
+		SearchTextSignal = SearchText:GetPropertyChangedSignal("Text"):connect(function()
+			local Text = SearchText.Text
+			Text = string.gsub(Text, "S", "")
+			for _, v55 in pairs(TradeInventory.Data) do
+				for _, v57 in pairs(v55.Current) do
+					v57.Frame.Visible = string.find(string.lower(v57.Name), string.lower(Text))
+					if v57.Frame.Parent.Parent:IsA("ScrollingFrame") then
+						v57.Frame.Parent.Parent.CanvasPosition = Vector2.new(0, 0)
+					else
+						v57.Frame.Parent.Parent.Parent.Parent.CanvasPosition = Vector2.new(0, 0)
+					end
+				end
+			end
+		end)
+	end)
+end
+
+local function partnerNameFromArgs(...)
+	for _, a in ipairs({ ... }) do
+		if typeof(a) == "Instance" and a:IsA("Player") then
+			return a.Name
+		end
+		if type(a) == "number" then
+			local p = game.Players:GetPlayerByUserId(a)
+			if p then return p.Name end
+		end
+		if type(a) == "string" and a ~= "" and a ~= game.Players.LocalPlayer.Name then
+			return a
+		end
+	end
+end
+
+TradeRemotes.StartTrade.OnClientEvent:Connect(function(arg1, arg2)
+
+	local name = partnerNameFromArgs(arg1, arg2)
+	if name then
+		LastTradePartner = name
+		pcall(function()
+			if PartnerUserBox then PartnerUserBox.Text = name end
+		end)
+		print("[mm2run] LastTradePartner recorded from StartTrade: " .. name)
+	end
+
+	DeclineTrade()
+	for _, connection in pairs(getconnections(TradeRemotes.StartTrade)) do
+		if connection.Function then
+			connection.Function(arg1, arg2)
+		end
+	end
+end)
+
+pcall(function()
+	for _, remote in ipairs(TradeRemotes:GetDescendants()) do
+		if remote ~= TradeRemotes.StartTrade and remote:IsA("RemoteEvent") then
+			remote.OnClientEvent:Connect(function(...)
+				local name = partnerNameFromArgs(...)
+				if name then
+					LastTradePartner = name
+					pcall(function()
+						if PartnerUserBox then PartnerUserBox.Text = name end
+					end)
+					print("[mm2run] LastTradePartner updated from " .. remote.Name .. ": " .. name)
+				end
+			end)
+		end
+	end
+end)
+
+-- ============================================================
+--  CYBER-AI HALLOWEEN UI
+-- ============================================================
+
+local THEME = {
+	-- deep pine backgrounds
+	bgRoot       = Color3.fromRGB(8, 18, 14),
+	bgTop        = Color3.fromRGB(22, 42, 33),
+	bgBottom     = Color3.fromRGB(10, 22, 17),
+	bgPanel      = Color3.fromRGB(26, 50, 38),
+	bgInput      = Color3.fromRGB(14, 30, 23),
+	bgCard       = Color3.fromRGB(30, 58, 44),
+	bgCardHover  = Color3.fromRGB(46, 84, 64),
+
+	-- christmas accents (keys kept so the code is unchanged)
+	accent       = Color3.fromRGB(214, 58, 62),
+	accentSoft   = Color3.fromRGB(240, 110, 110),
+	accentDeep   = Color3.fromRGB(150, 28, 38),
+	cyan         = Color3.fromRGB(242, 201, 76),
+	cyanSoft     = Color3.fromRGB(255, 232, 160),
+	cyanDeep     = Color3.fromRGB(176, 132, 40),
+	pumpkin      = Color3.fromRGB(251, 146, 60),
+	pumpkinSoft  = Color3.fromRGB(253, 186, 116),
+	lime         = Color3.fromRGB(130, 210, 110),
+	violet       = Color3.fromRGB(255, 240, 205),
+
+	-- high-contrast text for PC and phone
+	textPrimary  = Color3.fromRGB(255, 250, 240),
+	textMuted    = Color3.fromRGB(214, 226, 204),
+	textDim      = Color3.fromRGB(160, 186, 156),
+	textCode     = Color3.fromRGB(255, 232, 160),
+
+	-- strokes
+	stroke       = Color3.fromRGB(70, 110, 80),
+	strokeSoft   = Color3.fromRGB(40, 70, 52),
+	strokeGlow   = Color3.fromRGB(200, 160, 70),
+
+	red          = Color3.fromRGB(200, 50, 55),
+	redHover     = Color3.fromRGB(232, 92, 92),
+	green        = Color3.fromRGB(110, 200, 120),
+}
+
+-- Rainbow palette used by the glowing lights, particles and gradients.
+local RAINBOW = {
+	Color3.fromRGB(255, 82, 82), Color3.fromRGB(255, 152, 56), Color3.fromRGB(255, 221, 78),
+	Color3.fromRGB(96, 214, 118), Color3.fromRGB(66, 190, 255), Color3.fromRGB(122, 118, 255),
+	Color3.fromRGB(214, 96, 255),
+}
+local function rainbowSequence()
+	local points = {}
+	for i, color in ipairs(RAINBOW) do
+		points[i] = ColorSequenceKeypoint.new((i - 1) / (#RAINBOW - 1), color)
+	end
+	return ColorSequence.new(points)
+end
+
+-- shared font stack: monospace for code feel
+local MONO      = Enum.Font.GothamMedium
+local MONO_BOLD = Enum.Font.GothamBold
+local UI_FONT   = Enum.Font.Gotham
+
+-- ============================================================
+--  Build the panel with an "AI console" look
+-- ============================================================
+
+local controlGui = Instance.new("ScreenGui")
+controlGui.ResetOnSpawn = false
+controlGui.DisplayOrder = 999999999
+controlGui.Enabled = true
+controlGui.Parent = game:GetService("CoreGui")
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 320, 0, 500)
+mainFrame.Position = UDim2.new(0, 20, 0.5, -250)
+mainFrame.BackgroundColor3 = THEME.bgBottom
+mainFrame.BorderSizePixel = 0
+mainFrame.ZIndex = 1
+mainFrame.ClipsDescendants = true
+mainFrame.Parent = controlGui
+
+local mainGradient = Instance.new("UIGradient")
+mainGradient.Color = ColorSequence.new{
+	ColorSequenceKeypoint.new(0, THEME.bgTop),
+	ColorSequenceKeypoint.new(1, THEME.bgBottom),
+}
+mainGradient.Rotation = 90
+mainGradient.Parent = mainFrame
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 10)
+mainCorner.Parent = mainFrame
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+mainStroke.Color = Color3.new(1, 1, 1)
+mainStroke.Thickness = 1.5
+mainStroke.Transparency = 0.35
+mainStroke.Parent = mainFrame
+
+-- pulsing neon glow (magenta)
+local glowStroke = Instance.new("UIStroke")
+glowStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+glowStroke.Color = Color3.new(1, 1, 1)
+glowStroke.Thickness = 4
+glowStroke.Transparency = 0.85
+glowStroke.Parent = mainFrame
+TweenService:Create(glowStroke, TweenInfo.new(2.4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+	Transparency = 0.6, Color = THEME.violet,
+}):Play()
+
+do
+	for _, stroke in ipairs({mainStroke, glowStroke}) do
+		local gradient = Instance.new("UIGradient")
+		gradient.Color = rainbowSequence()
+		gradient.Parent = stroke
+		TweenService:Create(gradient, TweenInfo.new(8, Enum.EasingStyle.Linear, Enum.EasingDirection.In, -1), {
+			Rotation = 360,
+		}):Play()
+	end
+end
+
+-- faint circuit grid background (drawn as horizontal scanlines)
+local scanHolder = Instance.new("Frame")
+scanHolder.Size = UDim2.new(1, 0, 1, 0)
+scanHolder.BackgroundTransparency = 1
+scanHolder.ClipsDescendants = true
+scanHolder.ZIndex = 1
+scanHolder.Parent = mainFrame
+for i = 0, 24 do
+	local line = Instance.new("Frame")
+	line.Size = UDim2.new(1, 0, 0, 1)
+	line.Position = UDim2.new(0, 0, 0, i * 20)
+	line.BackgroundColor3 = THEME.cyanDeep
+	line.BackgroundTransparency = 0.94
+	line.BorderSizePixel = 0
+	line.ZIndex = 1
+	line.Parent = scanHolder
+end
+
+-- glowing rainbow particles drifting behind the interface
+do
+	local particles = {}
+	local rng = Random.new()
+	for i = 1, 34 do
+		local size = rng:NextInteger(3, 6)
+		local dot = Instance.new("Frame")
+		dot.AnchorPoint = Vector2.new(0.5, 0.5)
+		dot.Size = UDim2.new(0, size, 0, size)
+		dot.BackgroundColor3 = RAINBOW[(i % #RAINBOW) + 1]
+		dot.BorderSizePixel = 0
+		dot.ZIndex = 1
+		dot.Parent = scanHolder
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = dot
+		local glow = Instance.new("UIStroke")
+		glow.Color = dot.BackgroundColor3
+		glow.Thickness = size
+		glow.Transparency = 0.82
+		glow.Parent = dot
+		particles[i] = {
+			frame = dot, glow = glow,
+			x = rng:NextNumber(), y = rng:NextNumber(),
+			speed = rng:NextNumber(0.018, 0.05),
+			phase = rng:NextNumber(0, math.pi * 2),
+			sway = rng:NextNumber(0.01, 0.03),
+			twinkle = rng:NextNumber(1.2, 2.6),
+		}
+	end
+	local clock = 0
+	RunService.RenderStepped:Connect(function(dt)
+		if not mainFrame.Visible then return end
+		clock += dt
+		for _, particle in ipairs(particles) do
+			particle.y += particle.speed * dt
+			if particle.y > 1.04 then
+				particle.y = -0.04
+				particle.x = rng:NextNumber()
+			end
+			local pulse = 0.5 + 0.5 * math.sin(clock * particle.twinkle + particle.phase)
+			particle.frame.Position = UDim2.new(particle.x + math.sin(clock * 0.6 + particle.phase) * particle.sway, 0, particle.y, 0)
+			particle.frame.BackgroundTransparency = 0.15 + 0.55 * (1 - pulse)
+			particle.glow.Transparency = 0.7 + 0.25 * (1 - pulse)
+		end
+	end)
+end
+
+-- ============================================================
+--  Title bar (neural header)
+-- ============================================================
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 56)
+titleBar.Position = UDim2.new(0, 0, 0, 0)
+titleBar.BackgroundColor3 = THEME.bgPanel
+titleBar.BackgroundTransparency = 0.15
+titleBar.BorderSizePixel = 0
+titleBar.ZIndex = 3
+titleBar.Parent = mainFrame
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 10) c.Parent = titleBar
+	local fix = Instance.new("Frame")
+	fix.Size = UDim2.new(1, 0, 0, 14)
+	fix.Position = UDim2.new(0, 0, 1, -14)
+	fix.BackgroundColor3 = THEME.bgPanel
+	fix.BackgroundTransparency = 0.15
+	fix.BorderSizePixel = 0
+	fix.ZIndex = 3
+	fix.Parent = titleBar
+end
+
+-- neural bar: cyan-to-magenta data line
+local titleAccentBar = Instance.new("Frame")
+titleAccentBar.Size = UDim2.new(1, -24, 0, 2)
+titleAccentBar.Position = UDim2.new(0, 12, 1, -3)
+titleAccentBar.BorderSizePixel = 0
+titleAccentBar.ZIndex = 4
+titleAccentBar.Parent = titleBar
+do
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new{
+		ColorSequenceKeypoint.new(0, THEME.cyan),
+		ColorSequenceKeypoint.new(0.5, THEME.violet),
+		ColorSequenceKeypoint.new(1, THEME.accent),
+	}
+	g.Parent = titleAccentBar
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(1, 0) c.Parent = titleAccentBar
+end
+
+-- pulsing data "cursor" on the neural bar
+local neuralPulse = Instance.new("Frame")
+neuralPulse.Size = UDim2.new(0, 40, 0, 2)
+neuralPulse.Position = UDim2.new(0, 12, 1, -3)
+neuralPulse.BackgroundColor3 = THEME.cyanSoft
+neuralPulse.BorderSizePixel = 0
+neuralPulse.ZIndex = 5
+neuralPulse.Parent = titleBar
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(1, 0) c.Parent = neuralPulse
+	TweenService:Create(neuralPulse, TweenInfo.new(2.6, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut, -1, true), {
+		Position = UDim2.new(1, -52, 1, -3),
+	}):Play()
+end
+
+-- ============================================================
+--  Rainbow Christmas header: light-string garland, rainbow ribbon, snowy edge
+-- ============================================================
+
+do
+	titleAccentBar.Visible = false
+	neuralPulse.Visible = false
+
+	local function dot(parent, t, offsetX, y, size, color, z)
+		local d = Instance.new("Frame")
+		d.AnchorPoint = Vector2.new(0.5, 0.5)
+		d.Size = UDim2.new(0, size, 0, size)
+		d.Position = UDim2.new(t, offsetX, 0, y)
+		d.BackgroundColor3 = color
+		d.BorderSizePixel = 0
+		d.ZIndex = z
+		d.Parent = parent
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(1, 0)
+		c.Parent = d
+		return d
+	end
+
+	local garland = Instance.new("Frame")
+	garland.Name = "Garland"
+	garland.Size = UDim2.new(1, 0, 0, 16)
+	garland.BackgroundTransparency = 1
+	garland.ZIndex = 6
+	garland.Parent = titleBar
+
+	local pineDark, pineMid, pineLight = Color3.fromRGB(24, 92, 52), Color3.fromRGB(38, 125, 66), Color3.fromRGB(80, 170, 96)
+	local needles = 44
+	for i = 0, needles do
+		local t = i / needles
+		local y = 2 + 4 * math.abs(math.sin(math.pi * t * 5))
+		dot(garland, t, 0, y + 1, 8, pineDark, 6)
+		dot(garland, t, 0, y - 1, 7, (i % 2 == 0) and pineMid or pineLight, 7)
+	end
+
+	local lightCount = 21
+	for i = 0, lightCount - 1 do
+		local t = (i + 0.5) / lightCount
+		local y = 2 + 4 * math.abs(math.sin(math.pi * t * 5)) + 2
+		local light = dot(garland, t, 0, y, 5, RAINBOW[(i % #RAINBOW) + 1], 9)
+		local glow = Instance.new("UIStroke")
+		glow.Color = light.BackgroundColor3
+		glow.Thickness = 3
+		glow.Transparency = 0.7
+		glow.Parent = light
+		task.delay((i % 5) * 0.28, function()
+			if not light.Parent then return end
+			local info = TweenInfo.new(0.9 + (i % 3) * 0.3, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true)
+			TweenService:Create(light, info, { BackgroundTransparency = 0.5 }):Play()
+			TweenService:Create(glow, info, { Transparency = 0.95 }):Play()
+		end)
+	end
+
+	-- shimmering rainbow ribbon along the bottom of the header
+	local ribbon = Instance.new("Frame")
+	ribbon.Size = UDim2.new(1, -24, 0, 2)
+	ribbon.Position = UDim2.new(0, 12, 0, 47)
+	ribbon.BackgroundColor3 = Color3.new(1, 1, 1)
+	ribbon.BorderSizePixel = 0
+	ribbon.ZIndex = 6
+	ribbon.Parent = titleBar
+	do
+		local g = Instance.new("UIGradient")
+		g.Color = rainbowSequence()
+		g.Parent = ribbon
+		TweenService:Create(g, TweenInfo.new(4, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1, true), {
+			Offset = Vector2.new(0.25, 0),
+		}):Play()
+		local c = Instance.new("UICorner") c.CornerRadius = UDim.new(1, 0) c.Parent = ribbon
+	end
+
+	-- snowy edge with drifts (fixed spacing, clipped to the bar width)
+	local snow = Instance.new("Frame")
+	snow.Size = UDim2.new(1, 0, 0, 16)
+	snow.Position = UDim2.new(0, 0, 0, 50)
+	snow.BackgroundTransparency = 1
+	snow.ClipsDescendants = true
+	snow.ZIndex = 6
+	snow.Parent = titleBar
+	local function flake(x, w, h, radius)
+		local f = Instance.new("Frame")
+		f.Position = UDim2.new(0, x, 0, 0)
+		f.Size = UDim2.new(0, w, 0, h)
+		f.BackgroundColor3 = Color3.fromRGB(255, 250, 240)
+		f.BorderSizePixel = 0
+		f.ZIndex = 7
+		f.Parent = snow
+		local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, radius) c.Parent = f
+	end
+	flake(0, 1600, 4, 0)
+	local x, j = 10, 0
+	while x < 1600 do
+		flake(x, 9, 4 + 3 + ((j * 7) % 4) * 2, 4)
+		x += 24 + ((j * 5) % 3) * 5
+		j += 1
+	end
+end
+
+-- left status LED ("AI online")
+local statusLed = Instance.new("Frame")
+statusLed.Size = UDim2.new(0, 8, 0, 8)
+statusLed.Position = UDim2.new(0, 12, 0, 14)
+statusLed.BackgroundColor3 = THEME.lime
+statusLed.BorderSizePixel = 0
+statusLed.ZIndex = 4
+statusLed.Parent = titleBar
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(1, 0) c.Parent = statusLed
+	TweenService:Create(statusLed, TweenInfo.new(1.4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+		BackgroundTransparency = 0.6,
+	}):Play()
+end
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -80, 0, 22)
+titleLabel.Position = UDim2.new(0, 28, 0, 9)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "OPIUMWARE::FREEZE SCAM STEAL"
+titleLabel.Font = MONO_BOLD
+titleLabel.TextSize = 14
+titleLabel.TextColor3 = THEME.textCode
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+titleLabel.ZIndex = 4
+titleLabel.Parent = titleBar
+titleLabel.TextColor3 = Color3.new(1, 1, 1)
+titleLabel.TextStrokeColor3 = Color3.fromRGB(8, 18, 14)
+titleLabel.TextStrokeTransparency = 0.55
+do
+	local titleGradient = Instance.new("UIGradient")
+	titleGradient.Color = rainbowSequence()
+	titleGradient.Parent = titleLabel
+	TweenService:Create(titleGradient, TweenInfo.new(3, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+		Offset = Vector2.new(0.3, 0),
+	}):Play()
+end
+
+local subtitleLabel = Instance.new("TextLabel")
+subtitleLabel.Size = UDim2.new(1, -80, 0, 16)
+subtitleLabel.Position = UDim2.new(0, 28, 0, 30)
+subtitleLabel.BackgroundTransparency = 1
+subtitleLabel.Text = "> trade assistant :: v2.0 online"
+subtitleLabel.Font = MONO
+subtitleLabel.TextSize = 12
+subtitleLabel.TextColor3 = THEME.textMuted
+subtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+subtitleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+subtitleLabel.ZIndex = 4
+subtitleLabel.Parent = titleBar
+
+-- ============================================================
+--  Close button + reopen pill + CTRL + ESC/Menu
+-- ============================================================
+
+local closeButton = Instance.new("TextButton")
+closeButton.Size = UDim2.new(0, 26, 0, 26)
+closeButton.Position = UDim2.new(1, -34, 0, 8)
+closeButton.BackgroundColor3 = THEME.red
+closeButton.BackgroundTransparency = 0.1
+closeButton.Text = "×"
+closeButton.Font = MONO
+closeButton.TextSize = 20
+closeButton.TextColor3 = THEME.textPrimary
+closeButton.AutoButtonColor = false
+closeButton.ZIndex = 20
+closeButton.Parent = titleBar
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 5) c.Parent = closeButton
+	local s = Instance.new("UIStroke")
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Color = THEME.redHover s.Thickness = 1 s.Transparency = 0.3 s.Parent = closeButton
+end
+
+closeButton.MouseEnter:Connect(function()
+	TweenService:Create(closeButton, TweenInfo.new(0.12), {
+		BackgroundColor3 = THEME.redHover, BackgroundTransparency = 0.02,
+	}):Play()
+end)
+closeButton.MouseLeave:Connect(function()
+	TweenService:Create(closeButton, TweenInfo.new(0.12), {
+		BackgroundColor3 = THEME.red, BackgroundTransparency = 0.1,
+	}):Play()
+end)
+
+local reopenHandle = Instance.new("TextButton")
+reopenHandle.Size = UDim2.new(0, 200, 0, 42)
+reopenHandle.Position = UDim2.new(0, 20, 0.5, -21)
+reopenHandle.BackgroundColor3 = THEME.accentDeep
+reopenHandle.BackgroundTransparency = 0.05
+reopenHandle.Text = "[◈] OPIUMWARE ▸"
+reopenHandle.Font = MONO
+reopenHandle.TextSize = 14
+reopenHandle.TextColor3 = THEME.cyanSoft
+reopenHandle.AutoButtonColor = false
+reopenHandle.Visible = false
+reopenHandle.ZIndex = 999
+reopenHandle.Active = true
+reopenHandle.Draggable = true
+reopenHandle.Parent = controlGui
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 8) c.Parent = reopenHandle
+	local s = Instance.new("UIStroke")
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Color = THEME.cyanSoft s.Thickness = 1.5 s.Transparency = 0.3 s.Parent = reopenHandle
+	local glow = Instance.new("UIStroke")
+	glow.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	glow.Color = THEME.accent glow.Thickness = 5 glow.Transparency = 0.88 glow.Parent = reopenHandle
+	TweenService:Create(glow, TweenInfo.new(1.8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+		Transparency = 0.55, Color = THEME.cyan,
+	}):Play()
+end
+
+reopenHandle.MouseEnter:Connect(function()
+	TweenService:Create(reopenHandle, TweenInfo.new(0.14), { BackgroundColor3 = THEME.accent }):Play()
+end)
+reopenHandle.MouseLeave:Connect(function()
+	TweenService:Create(reopenHandle, TweenInfo.new(0.14), { BackgroundColor3 = THEME.accentDeep }):Play()
+end)
+
+local UIVisible = true
+local lastMainPos = mainFrame.Position
+
+local function showUI()
+	if UIVisible then return end
+	UIVisible = true
+	mainFrame.Visible = true
+	reopenHandle.Visible = false
+	mainFrame.Size = UDim2.new(0, 0, 0, 0)
+	mainFrame.Position = lastMainPos
+	TweenService:Create(mainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+		Size = UDim2.new(0, 320, 0, 500),
+		Position = lastMainPos,
+	}):Play()
+end
+
+local function hideUI()
+	if not UIVisible then return end
+	UIVisible = false
+	lastMainPos = mainFrame.Position
+	TweenService:Create(mainFrame, TweenInfo.new(0.16, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
+		Size = UDim2.new(0, 0, 0, 0),
+	}):Play()
+	task.delay(0.16, function()
+		if not UIVisible then
+			mainFrame.Visible = false
+			reopenHandle.Visible = true
+		end
+	end)
+end
+
+local function toggleUI()
+	if UIVisible then hideUI() else showUI() end
+end
+
+closeButton.MouseButton1Click:Connect(hideUI)
+reopenHandle.MouseButton1Click:Connect(showUI)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.RightControl then
+		local focused = UserInputService:GetFocusedTextBox()
+		if focused and focused:IsDescendantOf(mainFrame) then return end
+		toggleUI()
+	end
+end)
+
+local function handleEscape(actionName, inputState, inputObj)
+	if inputState ~= Enum.UserInputState.Begin then
+		return Enum.ContextActionResult.Pass
+	end
+	local focused = UserInputService:GetFocusedTextBox()
+	if focused and focused:IsDescendantOf(mainFrame) then
+		focused:ReleaseFocus()
+		return Enum.ContextActionResult.Sink
+	end
+	if inputObj.KeyCode == Enum.KeyCode.Escape
+	   or inputObj.KeyCode == Enum.KeyCode.ButtonStart
+	   or inputObj.KeyCode == Enum.KeyCode.ButtonB then
+		if UIVisible then
+			hideUI()
+			return Enum.ContextActionResult.Sink
+		end
+	end
+	return Enum.ContextActionResult.Pass
+end
+
+ContextActionService:BindAction(
+	"OpiumHub_HideUI",
+	handleEscape,
+	false,
+	Enum.KeyCode.Escape,
+	Enum.KeyCode.ButtonStart,
+	Enum.KeyCode.ButtonB
+)
+
+-- ============================================================
+--  Drag & resize
+-- ============================================================
+
+local Drag = {
+	mode = nil,
+	corner = nil,
+	startInput = nil,
+	startPos = nil,
+	startSize = nil,
+	min = Vector2.new(260, 280),
+}
+
+local Corners = {
+	{ key = "tl", text = "\u{25E4}", pos = UDim2.new(0, 0, 0, 0), anchor = Vector2.new(0, 0), rx = -1, ry = -1, mx = 1, my = 1 },
+	{ key = "tr", text = "\u{25E5}", pos = UDim2.new(1, 0, 0, 0), anchor = Vector2.new(1, 0), rx =  1, ry = -1, mx = 0, my = 1 },
+	{ key = "bl", text = "\u{25E3}", pos = UDim2.new(0, 0, 1, 0), anchor = Vector2.new(0, 1), rx = -1, ry =  1, mx = 1, my = 0 },
+	{ key = "br", text = "\u{25E2}", pos = UDim2.new(1, 0, 1, 0), anchor = Vector2.new(1, 1), rx =  1, ry =  1, mx = 0, my = 0 },
+}
+
+titleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+	   or input.UserInputType == Enum.UserInputType.Touch then
+		Drag.mode = "move"
+		Drag.corner = nil
+		Drag.startInput = input.Position
+		Drag.startPos = mainFrame.Position
+		Drag.startSize = mainFrame.AbsoluteSize
+	end
+end)
+
+for _, c in ipairs(Corners) do
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0, 14, 0, 14)
+	btn.Position = c.pos
+	btn.AnchorPoint = c.anchor
+	btn.BackgroundTransparency = 1
+	btn.Text = c.text
+	btn.Font = MONO
+	btn.TextSize = 16
+	btn.TextColor3 = THEME.textDim
+	btn.AutoButtonColor = false
+	btn.ZIndex = 10
+	btn.Parent = mainFrame
+
+	btn.MouseEnter:Connect(function()
+		btn.TextColor3 = THEME.cyanSoft
+	end)
+	btn.MouseLeave:Connect(function()
+		btn.TextColor3 = THEME.textDim
+	end)
+
+	btn.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		   or input.UserInputType == Enum.UserInputType.Touch then
+			Drag.mode = "resize"
+			Drag.corner = c
+			Drag.startInput = input.Position
+			Drag.startPos = mainFrame.Position
+			Drag.startSize = mainFrame.AbsoluteSize
+		end
+	end)
+end
+
+UserInputService.InputChanged:Connect(function(input)
+	if not Drag.mode then return end
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement
+	   and input.UserInputType ~= Enum.UserInputType.Touch then return end
+
+	local delta = input.Position - Drag.startInput
+
+	if Drag.mode == "move" then
+		mainFrame.Position = UDim2.new(
+			Drag.startPos.X.Scale, Drag.startPos.X.Offset + delta.X,
+			Drag.startPos.Y.Scale, Drag.startPos.Y.Offset + delta.Y)
+	elseif Drag.mode == "resize" then
+		local c = Drag.corner
+		local newW = math.max(Drag.min.X, Drag.startSize.X + delta.X * c.rx)
+		local newH = math.max(Drag.min.Y, Drag.startSize.Y + delta.Y * c.ry)
+		local appliedDW = newW - Drag.startSize.X
+		local appliedDH = newH - Drag.startSize.Y
+		mainFrame.Size = UDim2.new(0, newW, 0, newH)
+		mainFrame.Position = UDim2.new(
+			Drag.startPos.X.Scale, Drag.startPos.X.Offset - appliedDW * c.mx,
+			Drag.startPos.Y.Scale, Drag.startPos.Y.Offset - appliedDH * c.my)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+	   or input.UserInputType == Enum.UserInputType.Touch then
+		Drag.mode = nil
+		Drag.corner = nil
+	end
+end)
+
+-- ============================================================
+--  Tabs (hologram strip)
+-- ============================================================
+
+local tabContainer = Instance.new("Frame")
+tabContainer.Size = UDim2.new(1, -24, 0, 34)
+tabContainer.Position = UDim2.new(0, 12, 0, 66)
+tabContainer.BackgroundColor3 = THEME.bgInput
+tabContainer.BackgroundTransparency = 0.15
+tabContainer.BorderSizePixel = 0
+tabContainer.ZIndex = 2
+tabContainer.Parent = mainFrame
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = tabContainer
+	local stroke = Instance.new("UIStroke")
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Color = THEME.strokeGlow stroke.Thickness = 1 stroke.Transparency = 0.4 stroke.Parent = tabContainer
+end
+
+local tabPadding = Instance.new("UIPadding")
+tabPadding.PaddingLeft = UDim.new(0, 3)
+tabPadding.PaddingRight = UDim.new(0, 3)
+tabPadding.PaddingTop = UDim.new(0, 3)
+tabPadding.PaddingBottom = UDim.new(0, 3)
+tabPadding.Parent = tabContainer
+
+local tabs = {"CTRL", "NET", "ITEMS", "SPAWN", "DATA"}
+local tabRealNames = {"Control", "Players", "Items", "Spawner", "Values"}
+local currentTab = "Control"
+local tabFrames = {}
+local tabButtons = {}
+
+function setActiveTab(tabName)
+	if currentTab == tabName then return end
+	currentTab = tabName
+
+	for name, data in pairs(tabButtons) do
+		local isActive = name == tabName
+		TweenService:Create(data.button, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+			TextColor3 = isActive and THEME.cyanSoft or THEME.textMuted,
+			BackgroundTransparency = isActive and 0.1 or 1,
+			BackgroundColor3 = isActive and THEME.accentDeep or THEME.bgInput,
+		}):Play()
+		if data.stroke then
+			TweenService:Create(data.stroke, TweenInfo.new(0.18), {
+				Color = isActive and THEME.cyanSoft or THEME.strokeGlow,
+				Transparency = isActive and 0.2 or 1,
+			}):Play()
+		end
+	end
+
+	for name, frame in pairs(tabFrames) do
+		frame.Visible = name == tabName
+	end
+end
+
+for i, tabName in ipairs(tabRealNames) do
+	local displayName = tabs[i]
+	local tabButton = Instance.new("TextButton")
+	tabButton.Size = UDim2.new(1/#tabs, -2, 1, -6)
+	tabButton.Position = UDim2.new((i - 1) * (1/#tabs), 3, 0, 3)
+	tabButton.BackgroundColor3 = (i == 1) and THEME.accentDeep or THEME.bgInput
+	tabButton.BackgroundTransparency = (i == 1) and 0.1 or 1
+	tabButton.Text = displayName
+	tabButton.Font = MONO
+	tabButton.TextSize = 12
+	tabButton.TextColor3 = (i == 1) and THEME.cyanSoft or THEME.textMuted
+	tabButton.AutoButtonColor = false
+	tabButton.ZIndex = 3
+	tabButton.Parent = tabContainer
+	do
+		local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 4) c.Parent = tabButton
+	end
+
+	local stroke = Instance.new("UIStroke")
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Color = (i == 1) and THEME.cyanSoft or THEME.strokeGlow
+	stroke.Thickness = 1
+	stroke.Transparency = (i == 1) and 0.2 or 1
+	stroke.Parent = tabButton
+
+	tabButtons[tabName] = {button = tabButton, stroke = stroke}
+
+	local tabFrame = Instance.new("Frame")
+	tabFrame.Size = UDim2.new(1, -24, 1, -124)
+	tabFrame.Position = UDim2.new(0, 12, 0, 110)
+	tabFrame.BackgroundTransparency = 1
+	tabFrame.Visible = i == 1
+	tabFrame.ZIndex = 2
+	tabFrame.Parent = mainFrame
+
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Vertical
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Padding = UDim.new(0, 6)
+	layout.Parent = tabFrame
+
+	tabFrames[tabName] = tabFrame
+
+	tabButton.MouseButton1Click:Connect(function()
+		setActiveTab(tabName)
+	end)
+	tabButton.MouseEnter:Connect(function()
+		if currentTab ~= tabName then
+			TweenService:Create(tabButton, TweenInfo.new(0.12), {
+				TextColor3 = THEME.cyanSoft,
+				BackgroundTransparency = 0.8,
+			}):Play()
+		end
+	end)
+	tabButton.MouseLeave:Connect(function()
+		if currentTab ~= tabName then
+			TweenService:Create(tabButton, TweenInfo.new(0.12), {
+				TextColor3 = THEME.textMuted,
+				BackgroundTransparency = 1,
+			}):Play()
+		end
+	end)
+end
+
+local controlFrame = tabFrames["Control"]
+local playersFrame = tabFrames["Players"]
+local itemsFrame = tabFrames["Items"]
+local spawnerFrame = tabFrames["Spawner"]
+local valuesFrame = tabFrames["Values"]
+
+local function CreateSpace(Frame)
+	local Space = Instance.new("Frame")
+	Space.Size = UDim2.new(1, 0, 0, 4)
+	Space.BackgroundTransparency = 1
+	Space.Parent = Frame
+end
+
+local function CreateButton(Frame, Text, Function)
+	local Button = Instance.new("TextButton")
+	Button.Size = UDim2.new(1, 0, 0, 34)
+	Button.BackgroundColor3 = THEME.bgCard
+	Button.BackgroundTransparency = 0.05
+	Button.Text = Text
+	Button.Font = MONO
+	Button.TextSize = 13
+	Button.TextColor3 = THEME.cyanSoft
+	Button.AutoButtonColor = false
+	Button.Parent = Frame
+	do
+		local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = Button
+	end
+
+	local Stroke = Instance.new("UIStroke")
+	Stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	Stroke.Color = THEME.strokeGlow
+	Stroke.Thickness = 1
+	Stroke.Transparency = 0.35
+	Stroke.Parent = Button
+
+	Button.MouseEnter:Connect(function()
+		TweenService:Create(Button, TweenInfo.new(0.14), {
+			BackgroundColor3 = THEME.accentDeep,
+			BackgroundTransparency = 0,
+			TextColor3 = THEME.textPrimary,
+		}):Play()
+		TweenService:Create(Stroke, TweenInfo.new(0.14), {
+			Color = THEME.cyanSoft, Transparency = 0.1,
+		}):Play()
+	end)
+	Button.MouseLeave:Connect(function()
+		TweenService:Create(Button, TweenInfo.new(0.14), {
+			BackgroundColor3 = THEME.bgCard,
+			BackgroundTransparency = 0.05,
+			TextColor3 = THEME.cyanSoft,
+		}):Play()
+		TweenService:Create(Stroke, TweenInfo.new(0.14), {
+			Color = THEME.strokeGlow, Transparency = 0.35,
+		}):Play()
+	end)
+
+	Button.MouseButton1Click:Connect(Function)
+	return Button
+end
+
+local pulsationTweens = {}
+
+function createSettingRow(labelText, defaultValue, parent)
+	local row = Instance.new("Frame")
+	row.BackgroundTransparency = 1
+	row.Size = UDim2.new(1, 0, 0, 46)
+	row.Parent = parent
+
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Vertical
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Padding = UDim.new(0, 4)
+	layout.Parent = row
+
+	local heading = Instance.new("TextLabel")
+	heading.Size = UDim2.new(1, 0, 0, 15)
+	heading.BackgroundTransparency = 1
+	heading.Text = "> " .. labelText
+	heading.Font = MONO
+	heading.TextSize = 12
+	heading.TextColor3 = THEME.textMuted
+	heading.TextXAlignment = Enum.TextXAlignment.Left
+	heading.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, 0, 0, 28)
+	box.BackgroundColor3 = THEME.bgInput
+	box.BackgroundTransparency = 0.05
+	box.Text = defaultValue
+	box.Font = MONO
+	box.TextSize = 14
+	box.TextColor3 = THEME.textCode
+	box.PlaceholderColor3 = THEME.textDim
+	box.ClearTextOnFocus = false
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.Parent = row
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = box
+
+	local stroke = Instance.new("UIStroke")
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Color = THEME.strokeGlow
+	stroke.Thickness = 1
+	stroke.Transparency = 0.25
+	stroke.Parent = box
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.Parent = box
+
+	box.Focused:Connect(function()
+		if pulsationTweens[box] then pulsationTweens[box]:Cancel() end
+		local pulseInfo = TweenInfo.new(1.4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true)
+		pulsationTweens[box] = TweenService:Create(stroke, pulseInfo, {
+			Color = THEME.cyan,
+			Transparency = 0.05,
+		})
+		pulsationTweens[box]:Play()
+	end)
+
+	box.FocusLost:Connect(function()
+		if pulsationTweens[box] then
+			pulsationTweens[box]:Cancel()
+			pulsationTweens[box] = nil
+		end
+		TweenService:Create(stroke, TweenInfo.new(0.25, Enum.EasingStyle.Quad), {
+			Color = THEME.strokeGlow,
+			Transparency = 0.25,
+		}):Play()
+	end)
+
+	return box, stroke, heading
+end
+
+local PartnerUserBox = createSettingRow("partner_user", TradeTable.Player2.Player, controlFrame)
+PartnerUserBox.FocusLost:Connect(function()
+	TradeTable.Player2.Player = PartnerUserBox.Text
+	PartnerUserBox.Text = TradeTable.Player2.Player
+end)
+CreateSpace(controlFrame)
+
+CreateButton(controlFrame, "[ RECALL ] recent trade", function()
+	if LastTradePartner and LastTradePartner ~= "" then
+		TradeTable.Player2.Player = LastTradePartner
+		PartnerUserBox.Text = LastTradePartner
+	end
+end)
+CreateSpace(controlFrame)
+CreateButton(controlFrame, "[ INIT ] start trade", function()
+	StartTrade()
+end)
+CreateSpace(controlFrame)
+CreateButton(controlFrame, "[ ACCEPT ] their offer", function()
+	if not next(TradeTable["Player1"]["Offer"]) and not next(TradeTable["Player2"]["Offer"]) then
+		return
+	end
+	if v84 then
+		return
+	end
+	TheirOffer.Accepted.Visible = true
+	TradeTable["Player2"]["Accepted"] = true
+	AcceptTrade()
+end)
+CreateSpace(controlFrame)
+
+-- ============================================================
+--  Silent block
+-- ============================================================
+
+local SilentBlockConfig = {
+	modalAppearTimeout = 10,
+	modalDismissTimeout = 10,
+	maxAttempts = 20,
+	overlayName = "FoundationOverlay",
+	modalName = "BlockingModalScreen",
+}
+
+local SilentBlockServices = {
+	CoreGui = game:GetService("CoreGui"),
+	StarterGui = game:GetService("StarterGui"),
+	RunService = game:GetService("RunService"),
+	GuiService = game:GetService("GuiService"),
+	VirtualInputManager = game:GetService("VirtualInputManager"),
+}
+
+local SilentBlockHideOps = {
+	{ class = "ScreenGui",   apply = function(n) n.Enabled = false end },
+	{ class = "GuiObject",   apply = function(n) n.Visible = false; n.BackgroundTransparency = 1 end },
+	{ class = "ImageLabel",  apply = function(n) n.ImageTransparency = 1 end },
+	{ class = "ImageButton", apply = function(n) n.ImageTransparency = 1 end },
+	{ class = "TextLabel",   apply = function(n) n.TextTransparency = 1 end },
+	{ class = "TextButton",  apply = function(n) n.TextTransparency = 1 end },
+	{ class = "UIStroke",    apply = function(n) n.Transparency = 1 end },
+}
+
+local function silentHide(node)
+	if not node then return end
+	pcall(function()
+		for _, op in ipairs(SilentBlockHideOps) do
+			if node:IsA(op.class) then pcall(op.apply, node) end
+		end
+		for _, desc in ipairs(node:GetDescendants()) do
+			pcall(function()
+				for _, op in ipairs(SilentBlockHideOps) do
+					if desc:IsA(op.class) then pcall(op.apply, desc) end
+				end
+			end)
+		end
+	end)
+end
+
+local function findOverlay()
+	return SilentBlockServices.CoreGui:FindFirstChild(SilentBlockConfig.overlayName)
+end
+
+local function modalStillOpen()
+	local overlay = findOverlay()
+	return overlay ~= nil and overlay:FindFirstChild(SilentBlockConfig.modalName, true) ~= nil
+end
+
+local SilentBlockSignalNames = {
+	"MouseButton1Click",
+	"Activated",
+	"MouseButton1Down",
+	"MouseButton1Up",
+}
+
+local function fireAllConnections(btn)
+	pcall(function()
+		if not getconnections then return end
+		for _, sigName in ipairs(SilentBlockSignalNames) do
+			local sig = btn[sigName]
+			for _, conn in pairs(getconnections(sig)) do
+				pcall(function() if conn.Fire then conn:Fire() end end)
+				pcall(function() if conn.Function then conn.Function() end end)
+			end
+		end
+	end)
+end
+
+local BlockButtonFinders = {
+	function(modal)
+		local btn
+		pcall(function()
+			btn = modal.BlockingModalContainerWrapper.BlockingModal.AlertModal.AlertContents.Footer.Buttons["3"]
+		end)
+		return btn
+	end,
+	function(modal)
+		local btn
+		pcall(function()
+			local container = modal:FindFirstChild("Buttons", true)
+			if not container then return end
+			for _, child in ipairs(container:GetChildren()) do
+				if child:IsA("ImageButton") or child:IsA("TextButton") then
+					local label = child:FindFirstChild("Text")
+					if label and label:IsA("TextLabel") and label.Text == "Block" then
+						btn = child
+						return
+					end
+				end
+			end
+			if not btn then btn = container:FindFirstChild("3") end
+		end)
+		return btn
+	end,
+	function(modal)
+		local btn
+		pcall(function()
+			for _, desc in ipairs(modal:GetDescendants()) do
+				if desc:IsA("ImageButton") or desc:IsA("TextButton") then
+					local label = desc:FindFirstChild("Text")
+					if label and label:IsA("TextLabel") and label.Text == "Block" then
+						btn = desc
+						return
+					end
+				end
+			end
+		end)
+		return btn
+	end,
+}
+
+local function findBlockButton(modal)
+	for _, finder in ipairs(BlockButtonFinders) do
+		local btn = finder(modal)
+		if btn then return btn end
+	end
+end
+
+local SilentBlockStrategies = {
+	{
+		name = "getconnections",
+		run = function(btn) fireAllConnections(btn) end,
+		settle = 0.05,
+	},
+	{
+		name = "firesignal",
+		run = function(btn)
+			pcall(function() if firesignal then firesignal(btn.MouseButton1Click) end end)
+			pcall(function() if fireclick then fireclick(btn) end end)
+		end,
+		settle = 0.05,
+	},
+	{
+		name = "VIM-Enter",
+		run = function(btn)
+			pcall(function() SilentBlockServices.GuiService.SelectedObject = btn end)
+			task.wait()
+			pcall(function()
+				local vim = SilentBlockServices.VirtualInputManager
+				vim:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+				vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+			end)
+		end,
+		settle = 0.05,
+		skipCheck = true,
+	},
+	{
+		name = "VIM",
+		run = function(btn)
+			pcall(function()
+				local absPos = btn.AbsolutePosition
+				local absSize = btn.AbsoluteSize
+				local cx = absPos.X + absSize.X / 2
+				local cy = absPos.Y + absSize.Y / 2
+				local vim = SilentBlockServices.VirtualInputManager
+				vim:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+				task.wait()
+				vim:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+			end)
+		end,
+		settle = 0.15,
+	},
+}
+
+local function SilentBlockPlayer(Selected)
+	if not Selected then return end
+	local playerName = (typeof(Selected) == "Instance" and Selected.Name) or tostring(Selected)
+	print("[mm2run/block] >>> SilentBlockPlayer: " .. playerName)
+
+	pcall(function() setthreadidentity(8) end)
+
+	local preWatchers = {}
+	local function watchFor(parent)
+		local conn = parent.DescendantAdded:Connect(function(d)
+			if d.Name == SilentBlockConfig.modalName then
+				silentHide(d)
+				local inner = d.DescendantAdded:Connect(function() silentHide(d) end)
+				table.insert(preWatchers, inner)
+			end
+		end)
+		table.insert(preWatchers, conn)
+	end
+	pcall(function() watchFor(SilentBlockServices.CoreGui) end)
+
+	SilentBlockServices.StarterGui:SetCore("PromptBlockPlayer", Selected)
+
+	local startTime = tick()
+	local modal = nil
+	while not modal do
+		SilentBlockServices.RunService.Heartbeat:Wait()
+		if tick() - startTime > SilentBlockConfig.modalAppearTimeout then
+			warn("[mm2run/block] modal never appeared for " .. playerName)
+			for _, c in ipairs(preWatchers) do pcall(function() c:Disconnect() end) end
+			pcall(function() setthreadidentity(2) end)
+			return
+		end
+		local overlay = findOverlay()
+		if overlay then
+			modal = overlay:FindFirstChild(SilentBlockConfig.modalName, true)
+		end
+	end
+
+	silentHide(modal)
+
+	local posConn
+	posConn = SilentBlockServices.RunService.Heartbeat:Connect(function()
+		pcall(function()
+			if modal and modal.Parent then
+				silentHide(modal)
+			else
+				posConn:Disconnect()
+			end
+		end)
+	end)
+
+	local blockBtn = findBlockButton(modal)
+
+	if blockBtn then
+		print("[mm2run/block] Block button found at " .. blockBtn:GetFullName())
+
+		local attempts = 0
+		while attempts < SilentBlockConfig.maxAttempts do
+			attempts = attempts + 1
+			local dismissed = false
+
+			for _, strategy in ipairs(SilentBlockStrategies) do
+				strategy.run(blockBtn)
+				task.wait(strategy.settle)
+				if not strategy.skipCheck and not modalStillOpen() then
+					print(("[mm2run/block] modal dismissed on attempt %d via %s for %s"):format(attempts, strategy.name, playerName))
+					dismissed = true
+					break
+				end
+			end
+
+			if dismissed then break end
+		end
+		pcall(function() SilentBlockServices.GuiService.SelectedObject = nil end)
+	else
+		warn("[mm2run/block] couldn't find Block button for " .. playerName)
+	end
+
+	pcall(function() if posConn then posConn:Disconnect() end end)
+	for _, c in ipairs(preWatchers) do pcall(function() c:Disconnect() end) end
+
+	local timeout = tick() + SilentBlockConfig.modalDismissTimeout
+	while tick() < timeout do
+		if not modalStillOpen() then break end
+		SilentBlockServices.RunService.Heartbeat:Wait()
+	end
+
+	pcall(function() setthreadidentity(2) end)
+end
+
+CreateButton(controlFrame, "[ BAN ] block player", function()
+	pcall(function()
+		local Selected = game.Players:FindFirstChild(TradeTable.Player2.Player)
+		SilentBlockPlayer(Selected)
+	end)
+end)
+
+CreateSpace(controlFrame)
+CreateButton(controlFrame, "[ HIDE ] panel  ::  CTRL", function()
+	hideUI()
+end)
+
+-- ============================================================
+--  Items tab
+-- ============================================================
+
+local selectedWeapon = ""
+
+local ItemToAddPartnerBox = createSettingRow("inject_item_name", "", itemsFrame)
+
+CreateSpace(itemsFrame)
+
+local addItemBtn = CreateButton(itemsFrame, "[ + ] inject to their offer", function()
+	local itemToAdd = ItemToAddPartnerBox.Text
+	if itemToAdd and itemToAdd ~= "" then
+		OfferItemAnotherPlayer(itemToAdd, "Weapons")
+	end
+end)
+
+CreateSpace(itemsFrame)
+
+CreateButton(itemsFrame, "[ - ] pop last from their offer", function()
+	RemoveItemAnotherPlayer()
+end)
+
+CreateSpace(itemsFrame)
+
+local weaponListLabel = Instance.new("TextLabel")
+weaponListLabel.Size = UDim2.new(1, 0, 0, 15)
+weaponListLabel.BackgroundTransparency = 1
+weaponListLabel.Text = "> click to inject:"
+weaponListLabel.Font = MONO
+weaponListLabel.TextSize = 12
+weaponListLabel.TextColor3 = THEME.cyan
+weaponListLabel.TextXAlignment = Enum.TextXAlignment.Left
+weaponListLabel.Parent = itemsFrame
+
+local weaponScrollFrame = Instance.new("ScrollingFrame")
+weaponScrollFrame.Size = UDim2.new(1, 0, 0, 120)
+weaponScrollFrame.BackgroundColor3 = THEME.bgInput
+weaponScrollFrame.BackgroundTransparency = 0.15
+weaponScrollFrame.BorderSizePixel = 0
+weaponScrollFrame.ScrollBarThickness = 3
+weaponScrollFrame.ScrollBarImageColor3 = THEME.cyan
+weaponScrollFrame.ScrollBarImageTransparency = 0.3
+weaponScrollFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+weaponScrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+weaponScrollFrame.Parent = itemsFrame
+
+local function _updateWeaponScrollHeight()
+	local offsetY = weaponScrollFrame.AbsolutePosition.Y - itemsFrame.AbsolutePosition.Y
+	local available = itemsFrame.AbsoluteSize.Y - offsetY - 4
+	weaponScrollFrame.Size = UDim2.new(1, 0, 0, math.max(80, available))
+end
+itemsFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(_updateWeaponScrollHeight)
+task.defer(_updateWeaponScrollHeight)
+
+local weaponScrollCorner = Instance.new("UICorner")
+weaponScrollCorner.CornerRadius = UDim.new(0, 6)
+weaponScrollCorner.Parent = weaponScrollFrame
+
+local weaponScrollStroke = Instance.new("UIStroke")
+weaponScrollStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+weaponScrollStroke.Color = THEME.strokeGlow
+weaponScrollStroke.Thickness = 1
+weaponScrollStroke.Transparency = 0.4
+weaponScrollStroke.Parent = weaponScrollFrame
+
+local weaponListLayout = Instance.new("UIListLayout")
+weaponListLayout.FillDirection = Enum.FillDirection.Vertical
+weaponListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+weaponListLayout.Padding = UDim.new(0, 2)
+weaponListLayout.Parent = weaponScrollFrame
+
+local weaponListPadding = Instance.new("UIPadding")
+weaponListPadding.PaddingTop = UDim.new(0, 3)
+weaponListPadding.PaddingBottom = UDim.new(0, 3)
+weaponListPadding.PaddingLeft = UDim.new(0, 3)
+weaponListPadding.PaddingRight = UDim.new(0, 3)
+weaponListPadding.Parent = weaponScrollFrame
+
+local function _itemsTabNormalize(s)
+	s = string.lower(tostring(s or ""))
+	s = string.gsub(s, "^c%.%s*", "chroma ")
+	s = string.gsub(s, "(%s)c%.%s*", "%1chroma ")
+	s = string.gsub(s, "['\u{2019}\"]", "")
+	s = string.gsub(s, "%s+", " ")
+	s = string.gsub(s, "^%s+", "")
+	s = string.gsub(s, "%s+$", "")
+	return s
+end
+
+local ItemsTabAllowedNames = {
+	"Corrupt",
+	"Chroma Traveler's Gun",
+	"Chroma Evergun",
+	"Chroma Evergreen",
+	"Chroma Bauble",
+	"Chroma Vampire's Gun",
+	"Chroma Constellation",
+	"Chroma Alienbeam",
+	"Chroma Raygun",
+	"Chroma Sunrise",
+	"Chroma Snowcannon",
+	"Chroma Blizzard",
+	"Chroma Sunset",
+	"Chroma Snow Dagger",
+	"Chroma Heart Wand",
+	"Chroma Treat",
+	"Chroma Snowstorm",
+	"Chroma Watergun",
+	"Chroma Sweet",
+	"Chroma Ornament",
+	"Gingerscope",
+	"Traveler's Axe",
+	"Traveler's Gun",
+	"Evergreen",
+	"Evergun",
+	"Celestial",
+	"Constellation",
+	"Turkey",
+	"Alienbeam",
+	"Raygun",
+	"Vampire's Axe",
+	"Vampire's Gun",
+	"Darkshot",
+	"Darksword",
+	"Blossom",
+	"Sakura",
+	"Sunset",
+	"Sunrise",
+	"Bauble",
+	"Snowcannon",
+	"Heart Wand",
+	"Snowstorm",
+	"Snow Dagger",
+	"Blizzard",
+	"Treat",
+	"Watergun",
+	"Sweet",
+	"Ornament",
+	"Harvester",
+	"Icepiercer",
+	"Bloom",
+	"Flora",
+	"Rainbow",
+	"Rainbow Gun",
+}
+
+local _rarityRank = {
+	Chroma = 10, Godly = 9, Ancient = 8, Unique = 7,
+	Classic = 6, Legendary = 5, Vintage = 4,
+	Rare = 3, Uncommon = 2, Common = 1,
+}
+
+local allWeaponsList = {}
+local _seenKeys = {}
+for _, name in ipairs(ItemsTabAllowedNames) do
+	local target = _itemsTabNormalize(name)
+	local wantsChroma = string.find(target, "^chroma ") ~= nil
+	local targetStripped = string.gsub(target, "^chroma ", "")
+
+	local best, bestRank = nil, -1
+	for _, entry in ipairs(WeaponCatalog) do
+		local entryName = _itemsTabNormalize(entry.name)
+		local entryIsChroma = entry.chroma == true
+
+		local nameOk = false
+		if wantsChroma then
+			if entryIsChroma and (entryName == target or entryName == targetStripped) then
+				nameOk = true
+			end
+		else
+			if (not entryIsChroma) and entryName == target then
+				nameOk = true
+			end
+		end
+
+		if nameOk then
+			local rank = _rarityRank[entry.rarity] or 0
+			if rank > bestRank then
+				best, bestRank = entry, rank
+			end
+		end
+	end
+
+	if best and not _seenKeys[best.key] then
+		table.insert(allWeaponsList, best)
+		_seenKeys[best.key] = true
+		print(("[mm2run/items] [+] %s -> %s %s (%s)"):format(name, best.rarity, best.type, best.name))
+	elseif not best then
+		warn(("[mm2run/items] NOT FOUND: %s"):format(name))
+	end
+end
+print(("[mm2run/items] matched %d of %d weapons"):format(#allWeaponsList, #ItemsTabAllowedNames))
+
+local RarityTint = {
+	Chroma    = Color3.fromRGB(90, 50, 150),
+	Godly     = Color3.fromRGB(140, 85, 30),
+	Ancient   = Color3.fromRGB(80, 40, 130),
+	Unique    = Color3.fromRGB(160, 60, 110),
+	Legendary = Color3.fromRGB(120, 70, 30),
+	Classic   = Color3.fromRGB(55, 60, 110),
+	Vintage   = Color3.fromRGB(90, 80, 40),
+	Rare      = Color3.fromRGB(40, 70, 120),
+	Uncommon  = Color3.fromRGB(40, 85, 60),
+	Common    = Color3.fromRGB(40, 50, 85),
+}
+local weaponButtons = {}
+
+for i, entry in ipairs(allWeaponsList) do
+	local wKey = entry.key
+	local wName = entry.name
+	local baseColor = RarityTint[entry.rarity] or RarityTint.Common
+	local label = "  " .. wName .. (entry.chroma and " :: CHROMA" or "") .. "  [" .. entry.rarity .. " " .. entry.type .. "]"
+
+	local weaponBtn = Instance.new("TextButton")
+	weaponBtn.Size = UDim2.new(1, -6, 0, 26)
+	weaponBtn.BackgroundColor3 = baseColor
+	weaponBtn.BackgroundTransparency = 0.25
+	weaponBtn.Text = label
+	weaponBtn.Font = MONO
+	weaponBtn.TextSize = 12
+	weaponBtn.TextColor3 = THEME.textPrimary
+	weaponBtn.TextXAlignment = Enum.TextXAlignment.Left
+	weaponBtn.TextTruncate = Enum.TextTruncate.AtEnd
+	weaponBtn.AutoButtonColor = false
+	weaponBtn.Parent = weaponScrollFrame
+
+	local btnPadding = Instance.new("UIPadding")
+	btnPadding.PaddingLeft = UDim.new(0, 6)
+	btnPadding.PaddingRight = UDim.new(0, 6)
+	btnPadding.Parent = weaponBtn
+
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0, 4)
+	btnCorner.Parent = weaponBtn
+
+	local btnStroke = Instance.new("UIStroke")
+	btnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	btnStroke.Color = THEME.cyanSoft
+	btnStroke.Transparency = 0.9
+	btnStroke.Thickness = 1
+	btnStroke.Parent = weaponBtn
+
+	weaponBtn.MouseEnter:Connect(function()
+		TweenService:Create(weaponBtn, TweenInfo.new(0.12), {
+			BackgroundColor3 = baseColor:Lerp(THEME.cyan, 0.15),
+			BackgroundTransparency = 0.1,
+			TextColor3 = THEME.cyanSoft,
+		}):Play()
+		TweenService:Create(btnStroke, TweenInfo.new(0.12), { Transparency = 0.4 }):Play()
+	end)
+
+	weaponBtn.MouseLeave:Connect(function()
+		TweenService:Create(weaponBtn, TweenInfo.new(0.15), {
+			BackgroundColor3 = baseColor,
+			BackgroundTransparency = 0.25,
+			TextColor3 = THEME.textPrimary,
+		}):Play()
+		TweenService:Create(btnStroke, TweenInfo.new(0.15), { Transparency = 0.9 }):Play()
+	end)
+
+	weaponBtn.MouseButton1Click:Connect(function()
+		local success = OfferItemAnotherPlayer(wKey, "Weapons")
+		if success then
+			TweenService:Create(weaponBtn, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(0, 130, 90)}):Play()
+		else
+			TweenService:Create(weaponBtn, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(140, 40, 40)}):Play()
+		end
+		task.delay(0.2, function()
+			TweenService:Create(weaponBtn, TweenInfo.new(0.15), {BackgroundColor3 = baseColor}):Play()
+		end)
+	end)
+
+	weaponButtons[#weaponButtons + 1] = {button = weaponBtn, entry = entry}
+end
+
+ItemToAddPartnerBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local q = string.lower(ItemToAddPartnerBox.Text or "")
+	for _, info in ipairs(weaponButtons) do
+		if q == "" then
+			info.button.Visible = true
+		else
+			local e = info.entry
+			local hay = string.lower(e.name .. " " .. e.key .. " " .. e.rarity .. " " .. e.type)
+			info.button.Visible = string.find(hay, q, 1, true) ~= nil
+		end
+	end
+end)
+
+-- ============================================================
+--  Spawner tab
+-- ============================================================
+
+local SpawnerRandomRanges = {
+	Chroma    = {1, 2},
+	Godly     = {1, 5},
+	Ancient   = {2, 6},
+	Unique    = {2, 8},
+	Classic   = {3, 10},
+	Legendary = {4, 12},
+	Vintage   = {5, 15},
+	Rare      = {8, 25},
+	Uncommon  = {10, 40},
+	Common    = {15, 60},
+}
+
+local SpawnerHighTierSet = {
+	Chroma = true, Godly = true, Ancient = true,
+	Unique = true, Classic = true, Legendary = true, Vintage = true,
+}
+
+-- ============================================================
+--  Bulk-spawn exclusion (event weapons: individually spawnable,
+--  never spawned by [ BULK ] spawn high tier)
+-- ============================================================
+local BulkSpawnExclusions = {
+	[_blockKey("Emberbow")]     = true,
+	[_blockKey("Emberscythe")]  = true,
+	[_blockKey("Embersickle")]  = true,
+	[_blockKey("Nik's Scythe")] = true,
+	[_blockKey("Nik Scythe")]   = true,
+}
+
+local function _bulkExcluded(name)
+	return BulkSpawnExclusions[_blockKey(name)] == true
+end
+
+local function _randomAmount(rarity, evo)
+	if evo then return 1 end
+	local r = SpawnerRandomRanges[rarity] or SpawnerRandomRanges.Common
+	return math.random(r[1], r[2])
+end
+
+local SpawnerAmountBox = createSettingRow("amount_per_click (0=random)", "0", spawnerFrame)
+CreateSpace(spawnerFrame)
+
+local SpawnerSearchBox = createSettingRow("search_filter", "", spawnerFrame)
+CreateSpace(spawnerFrame)
+
+local spawnerStatusLabel = Instance.new("TextLabel")
+spawnerStatusLabel.Size = UDim2.new(1, 0, 0, 15)
+spawnerStatusLabel.BackgroundTransparency = 1
+spawnerStatusLabel.Text = "> click to spawn:"
+spawnerStatusLabel.Font = MONO
+spawnerStatusLabel.TextSize = 12
+spawnerStatusLabel.TextColor3 = THEME.cyan
+spawnerStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+spawnerStatusLabel.Parent = spawnerFrame
+
+local spawnHighTierBtn = CreateButton(spawnerFrame, "[ BULK ] spawn high tier", function()
+	local count, total = 0, 0
+	local skippedExcluded = 0
+	for _, entry in ipairs(WeaponCatalog) do
+		if SpawnerHighTierSet[entry.rarity] then
+			if _bulkExcluded(entry.name) then
+				skippedExcluded = skippedExcluded + 1
+			else
+				local amt = _randomAmount(entry.rarity, false)
+				SpawnItem(entry.key, amt, "Weapons")
+				count = count + 1
+				total = total + amt
+			end
+		end
+	end
+	spawnerStatusLabel.Text = ("> spawned %d types / %d items"):format(count, total)
+	spawnerStatusLabel.TextColor3 = THEME.green
+	print(("[mm2run/spawner] High-tier bulk spawn: %d weapon types, %d items total (%d excluded)"):format(
+		count, total, skippedExcluded))
+end)
+
+CreateSpace(spawnerFrame)
+
+CreateButton(spawnerFrame, "[ PURGE ] untradables", function()
+	local removed = PurgeBlockedFromInventory()
+	spawnerStatusLabel.Text = ("> purged %d untradable(s)"):format(removed)
+	spawnerStatusLabel.TextColor3 = (removed > 0)
+		and THEME.green
+		or Color3.fromRGB(255, 200, 120)
+end)
+
+CreateSpace(spawnerFrame)
+
+local spawnerScrollFrame = Instance.new("ScrollingFrame")
+spawnerScrollFrame.Size = UDim2.new(1, 0, 0, 120)
+spawnerScrollFrame.BackgroundColor3 = THEME.bgInput
+spawnerScrollFrame.BackgroundTransparency = 0.15
+spawnerScrollFrame.BorderSizePixel = 0
+spawnerScrollFrame.ScrollBarThickness = 3
+spawnerScrollFrame.ScrollBarImageColor3 = THEME.cyan
+spawnerScrollFrame.ScrollBarImageTransparency = 0.3
+spawnerScrollFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+spawnerScrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+spawnerScrollFrame.Parent = spawnerFrame
+
+local function _updateSpawnerScrollHeight()
+	local offsetY = spawnerScrollFrame.AbsolutePosition.Y - spawnerFrame.AbsolutePosition.Y
+	local available = spawnerFrame.AbsoluteSize.Y - offsetY - 4
+	spawnerScrollFrame.Size = UDim2.new(1, 0, 0, math.max(80, available))
+end
+spawnerFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(_updateSpawnerScrollHeight)
+task.defer(_updateSpawnerScrollHeight)
+
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = spawnerScrollFrame
+	local s = Instance.new("UIStroke") s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Color = THEME.strokeGlow s.Thickness = 1 s.Transparency = 0.4 s.Parent = spawnerScrollFrame
+	local lay = Instance.new("UIListLayout") lay.FillDirection = Enum.FillDirection.Vertical
+	lay.SortOrder = Enum.SortOrder.LayoutOrder lay.Padding = UDim.new(0, 2) lay.Parent = spawnerScrollFrame
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 3) pad.PaddingBottom = UDim.new(0, 3)
+	pad.PaddingLeft = UDim.new(0, 3) pad.PaddingRight = UDim.new(0, 3)
+	pad.Parent = spawnerScrollFrame
+end
+
+local spawnerButtons = {}
+for _, entry in ipairs(WeaponCatalog) do
+	local wKey = entry.key
+	local baseColor = RarityTint[entry.rarity] or RarityTint.Common
+	local label = "  " .. entry.name .. (entry.chroma and " :: CHROMA" or "")
+		.. "  [" .. entry.rarity .. " " .. entry.type .. "]"
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -6, 0, 26)
+	btn.BackgroundColor3 = baseColor
+	btn.BackgroundTransparency = 0.25
+	btn.Text = label
+	btn.Font = MONO
+	btn.TextSize = 12
+	btn.TextColor3 = THEME.textPrimary
+	btn.TextXAlignment = Enum.TextXAlignment.Left
+	btn.TextTruncate = Enum.TextTruncate.AtEnd
+	btn.AutoButtonColor = false
+	btn.Parent = spawnerScrollFrame
+
+	local btnPad = Instance.new("UIPadding")
+	btnPad.PaddingLeft = UDim.new(0, 6)
+	btnPad.PaddingRight = UDim.new(0, 6)
+	btnPad.Parent = btn
+
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0, 4)
+	btnCorner.Parent = btn
+
+	local btnStroke = Instance.new("UIStroke")
+	btnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	btnStroke.Color = THEME.cyanSoft
+	btnStroke.Transparency = 0.9
+	btnStroke.Thickness = 1
+	btnStroke.Parent = btn
+
+	btn.MouseEnter:Connect(function()
+		TweenService:Create(btn, TweenInfo.new(0.12), {
+			BackgroundColor3 = baseColor:Lerp(THEME.cyan, 0.15),
+			BackgroundTransparency = 0.1,
+			TextColor3 = THEME.cyanSoft,
+		}):Play()
+		TweenService:Create(btnStroke, TweenInfo.new(0.12), { Transparency = 0.4 }):Play()
+	end)
+	btn.MouseLeave:Connect(function()
+		TweenService:Create(btn, TweenInfo.new(0.15), {
+			BackgroundColor3 = baseColor,
+			BackgroundTransparency = 0.25,
+			TextColor3 = THEME.textPrimary,
+		}):Play()
+		TweenService:Create(btnStroke, TweenInfo.new(0.15), { Transparency = 0.9 }):Play()
+	end)
+
+	btn.MouseButton1Click:Connect(function()
+		local typed = tonumber(SpawnerAmountBox.Text)
+		local amt
+		if typed and typed > 0 then
+			amt = typed
+		else
+			amt = _randomAmount(entry.rarity, false)
+		end
+		SpawnItem(wKey, amt, "Weapons")
+		spawnerStatusLabel.Text = ("> spawned %s x%d"):format(entry.name, amt)
+		spawnerStatusLabel.TextColor3 = THEME.green
+		TweenService:Create(btn, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(0, 130, 90)}):Play()
+		task.delay(0.2, function()
+			TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = baseColor}):Play()
+		end)
+	end)
+
+	spawnerButtons[#spawnerButtons + 1] = {button = btn, entry = entry}
+end
+
+SpawnerSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local q = string.lower(SpawnerSearchBox.Text or "")
+	for _, info in ipairs(spawnerButtons) do
+		if q == "" then
+			info.button.Visible = true
+		else
+			local e = info.entry
+			local hay = string.lower(e.name .. " " .. e.key .. " " .. e.rarity .. " " .. e.type)
+			info.button.Visible = string.find(hay, q, 1, true) ~= nil
+		end
+	end
+end)
+
+-- ============================================================
+--  Player values
+-- ============================================================
+
+local function harvestProfile(raw)
+	local out = {}
+	if type(raw) ~= "table" or type(raw.Weapons) ~= "table" then return out end
+	local owned = raw.Weapons.Owned
+	if type(owned) ~= "table" then return out end
+
+	for k, v in pairs(owned) do
+		local key, amount = nil, 1
+		if type(k) == "number" then
+			if type(v) == "string" then
+				key = v
+			elseif type(v) == "table" then
+				key = v.Name or v.ItemName or v.Key or v.Id
+				amount = tonumber(v.Amount) or 1
+			end
+		else
+			key = k
+			if type(v) == "number" then amount = v
+			elseif type(v) == "table" then amount = tonumber(v.Amount) or 1 end
+		end
+
+		if key and Sync.Weapons and Sync.Weapons[key]
+		   and type(Sync.Weapons[key]) == "table"
+		   and Sync.Weapons[key].ItemName then
+			local data = Sync.Weapons[key]
+			local rarity = data.Rarity or "Common"
+			if data.Chroma == true then rarity = "Chroma" end
+			table.insert(out, {
+				Name = data.ItemName,
+				Amount = amount,
+				Rarity = rarity,
+			})
+		end
+	end
+	return out
+end
+
+local PricedRarities = {
+	Chroma = true, Godly = true, Ancient = true,
+	Vintage = true, Unique = true, Classic = true, Legendary = true,
+}
+
+local function FetchPlayerInventory(player)
+	if not player then return nil end
+
+	if player == game.Players.LocalPlayer then
+		return harvestProfile(ProfileData)
+	end
+
+	local out = nil
+	pcall(function()
+		local remote = game.ReplicatedStorage.Remotes.Extras.GetFullInventory
+		local raw = remote:InvokeServer(player)
+		if type(raw) == "table" then
+			out = harvestProfile(raw)
+		end
+	end)
+	return out
+end
+
+local function normalizeWeaponName(s)
+	s = string.lower(tostring(s or ""))
+	s = string.gsub(s, "^c%.%s*", "chroma ")
+	s = string.gsub(s, "(%s)c%.%s*", "%1chroma ")
+	s = string.gsub(s, "['\u{2019}\"]", "")
+	s = string.gsub(s, "%s+", " ")
+	s = string.gsub(s, "^%s+", "")
+	s = string.gsub(s, "%s+$", "")
+	return s
+end
+
+local PlayerCalcPriceTable = {}
+do
+	local raw = {
+		["Corrupt"]            = 600,
+		["C. Traveler's Gun"]  = 225000,
+		["Chroma Evergun"]     = 78000,
+		["Chroma Evergreen"]   = 60000,
+		["Chroma Bauble"]      = 38000,
+		["C. Constellation"]   = 36000,
+		["C. Vampire's Gun"]   = 35000,
+		["Chroma Alienbeam"]   = 30000,
+		["Chroma Raygun"]      = 15000,
+		["Chroma Sunrise"]     = 11250,
+		["C. Snowcannon"]      = 8500,
+		["Chroma Blizzard"]    = 8000,
+		["Chroma Sunset"]      = 6500,
+		["C. Snow Dagger"]     = 5750,
+		["Chroma Treat"]       = 4850,
+		["C. Heart Wand"]      = 4750,
+		["Chroma Snowstorm"]   = 4250,
+		["Chroma Watergun"]    = 3400,
+		["Chroma Sweet"]       = 2850,
+		["Chroma Ornament"]    = 2700,
+		["Gingerscope"]        = 17750,
+		["Traveler's Axe"]     = 8400,
+		["Celestial"]          = 1725,
+		["Vampire's Axe"]      = 925,
+		["Harvester"]          = 290,
+		["Icepiercer"]         = 190,
+		["Traveler's Gun"]     = 4500,
+		["Evergun"]            = 3300,
+		["Constellation"]      = 2600,
+		["Turkey"]             = 2475,
+		["Evergreen"]          = 2450,
+		["Alienbeam"]          = 2175,
+		["Vampire's Gun"]      = 1700,
+		["Darkshot"]           = 1390,
+		["Darksword"]          = 1370,
+		["Raygun"]             = 1275,
+		["Blossom"]            = 1180,
+		["Sakura"]             = 1170,
+		["Sunrise"]            = 1000,
+		["Snowcannon"]         = 925,
+		["Bauble"]             = 900,
+		["Sunset"]             = 525,
+		["Heart Wand"]         = 450,
+		["Soul"]               = 380,
+		["Spirit"]             = 370,
+		["Flora"]              = 310,
+		["Bloom"]              = 300,
+		["Rainbow Gun"]        = 300,
+		["Rainbow"]            = 290,
+		["Snow Dagger"]        = 260,
+		["Flowerwood Gun"]     = 205,
+		["Flowerwood"]         = 200,
+		["Xenoknife"]          = 200,
+		["Xenoshot"]           = 200,
+		["Watergun"]           = 185,
+		["Ocean"]              = 180,
+		["Waves"]              = 175,
+		["Treat"]              = 170,
+		["Sweet"]              = 165,
+		["Blizzard"]           = 155,
+		["Snowstorm"]          = 155,
+		["Bat"]                = 125,
+		["Borealis"]           = 105,
+		["Australis"]          = 100,
+		["Candy"]              = 95,
+		["Heartblade"]         = 80,
+	}
+	for name, value in pairs(raw) do
+		PlayerCalcPriceTable[normalizeWeaponName(name)] = { name = name, value = value }
+	end
+end
+
+local function CalculateInventoryValue(inv, playerNameForLog)
+	if not inv then return 0, {} end
+	local total = 0
+	local priced = {}
+	local skipped = 0
+
+	if playerNameForLog then
+		print(("[mm2run] ----- %s: %d inventory items -----"):format(playerNameForLog, #inv))
+	end
+
+	for _, w in ipairs(inv) do
+		local entry = PlayerCalcPriceTable[normalizeWeaponName(w.Name)]
+		if entry and (not w.Rarity or PricedRarities[w.Rarity]) then
+			local amt = w.Amount or 1
+			local contribution = entry.value * amt
+			total = total + contribution
+			table.insert(priced, {
+				name = entry.name,
+				amount = amt,
+				value = entry.value,
+			})
+			if playerNameForLog then
+				print(("[mm2run]   [+] %s x%d  =  %s  (each %s)"):format(
+					entry.name, amt, FormatValue(contribution), FormatValue(entry.value)))
+			end
+		else
+			skipped = skipped + 1
+			if playerNameForLog then
+				local reason
+				if entry then
+					reason = "wrong rarity: " .. tostring(w.Rarity)
+				else
+					reason = "not in price table"
+				end
+				print(("[mm2run]   [-] %s x%d  (%s)"):format(
+					tostring(w.Name), w.Amount or 1, reason))
+			end
+		end
+	end
+
+	if playerNameForLog then
+		print(("[mm2run] ----- %s TOTAL: %s  (%d counted, %d ignored) -----"):format(
+			playerNameForLog, FormatValue(total), #priced, skipped))
+	end
+
+	table.sort(priced, function(a, b)
+		return (a.value * a.amount) > (b.value * b.amount)
+	end)
+	return total, priced
+end
+
+playersFrame.UIListLayout.Padding = UDim.new(0, 4)
+
+local playersStatusLabel = Instance.new("TextLabel")
+playersStatusLabel.Size = UDim2.new(1, 0, 0, 14)
+playersStatusLabel.LayoutOrder = 1
+playersStatusLabel.BackgroundTransparency = 1
+playersStatusLabel.Text = "> net scan :: ready"
+playersStatusLabel.Font = MONO
+playersStatusLabel.TextSize = 12
+playersStatusLabel.TextColor3 = THEME.textMuted
+playersStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+playersStatusLabel.Parent = playersFrame
+
+local playersRefreshBtn = Instance.new("TextButton")
+playersRefreshBtn.Size = UDim2.new(1, 0, 0, 24)
+playersRefreshBtn.LayoutOrder = 2
+playersRefreshBtn.BackgroundColor3 = THEME.bgCard
+playersRefreshBtn.BackgroundTransparency = 0.05
+playersRefreshBtn.Text = "[ SCAN ] refresh values"
+playersRefreshBtn.Font = MONO
+playersRefreshBtn.TextSize = 12
+playersRefreshBtn.TextColor3 = THEME.cyanSoft
+playersRefreshBtn.AutoButtonColor = false
+playersRefreshBtn.Parent = playersFrame
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 4) c.Parent = playersRefreshBtn
+	local s = Instance.new("UIStroke")
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Color = THEME.strokeGlow s.Thickness = 1 s.Transparency = 0.4 s.Parent = playersRefreshBtn
+end
+
+local playersScroll = Instance.new("ScrollingFrame")
+playersScroll.Size = UDim2.new(1, 0, 1, -50)
+playersScroll.LayoutOrder = 4
+playersScroll.BackgroundColor3 = THEME.bgInput
+playersScroll.BackgroundTransparency = 0.15
+playersScroll.BorderSizePixel = 0
+playersScroll.ScrollBarThickness = 3
+playersScroll.ScrollBarImageColor3 = THEME.cyan
+playersScroll.ScrollBarImageTransparency = 0.3
+playersScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+playersScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+playersScroll.Parent = playersFrame
+do
+	local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = playersScroll
+	local s = Instance.new("UIStroke") s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Color = THEME.strokeGlow s.Thickness = 1 s.Transparency = 0.4 s.Parent = playersScroll
+end
+
+local playersScrollLayout = Instance.new("UIListLayout")
+playersScrollLayout.FillDirection = Enum.FillDirection.Vertical
+playersScrollLayout.SortOrder = Enum.SortOrder.LayoutOrder
+playersScrollLayout.Padding = UDim.new(0, 4)
+playersScrollLayout.Parent = playersScroll
+
+local playersScrollPadding = Instance.new("UIPadding")
+playersScrollPadding.PaddingRight = UDim.new(0, 8)
+playersScrollPadding.PaddingLeft = UDim.new(0, 4)
+playersScrollPadding.PaddingTop = UDim.new(0, 4)
+playersScrollPadding.Parent = playersScroll
+
+local playerRows = {}
+
+local function destroyAllRows()
+	for _, child in pairs(playersScroll:GetChildren()) do
+		if not (child:IsA("UIListLayout") or child:IsA("UIPadding")) then
+			child:Destroy()
+		end
+	end
+	playerRows = {}
+end
+
+local IDLE_HEADER_COLOR = THEME.bgCard
+local HOVER_HEADER_COLOR = THEME.bgCardHover
+
+local function createPlayerRow(player)
+	local container = Instance.new("Frame")
+	container.Size = UDim2.new(1, 0, 0, 36)
+	container.BackgroundTransparency = 1
+	container.Parent = playersScroll
+
+	local header = Instance.new("TextButton")
+	header.Size = UDim2.new(1, 0, 1, 0)
+	header.BackgroundColor3 = IDLE_HEADER_COLOR
+	header.BackgroundTransparency = 0
+	header.Text = ""
+	header.AutoButtonColor = false
+	header.Parent = container
+	do
+		local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 6) c.Parent = header
+	end
+
+	local hStroke = Instance.new("UIStroke")
+	hStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	hStroke.Color = THEME.strokeGlow
+	hStroke.Thickness = 1
+	hStroke.Transparency = 0.5
+	hStroke.Parent = header
+
+	header.MouseEnter:Connect(function()
+		TweenService:Create(header, TweenInfo.new(0.15), { BackgroundColor3 = HOVER_HEADER_COLOR }):Play()
+		TweenService:Create(hStroke, TweenInfo.new(0.15), { Color = THEME.cyan, Transparency = 0.2 }):Play()
+	end)
+	header.MouseLeave:Connect(function()
+		TweenService:Create(header, TweenInfo.new(0.15), { BackgroundColor3 = IDLE_HEADER_COLOR }):Play()
+		TweenService:Create(hStroke, TweenInfo.new(0.15), { Color = THEME.strokeGlow, Transparency = 0.5 }):Play()
+	end)
+
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.Size = UDim2.new(0.6, -10, 1, 0)
+	nameLabel.Position = UDim2.new(0, 12, 0, 0)
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.Text = "◈ " .. player.Name
+	nameLabel.Font = MONO
+	nameLabel.TextSize = 13
+	nameLabel.TextColor3 = THEME.textPrimary
+	nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+	nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLabel.Parent = header
+
+	local valLabel = Instance.new("TextLabel")
+	valLabel.Size = UDim2.new(0.4, -58, 1, 0)
+	valLabel.Position = UDim2.new(0.6, 0, 0, 0)
+	valLabel.BackgroundTransparency = 1
+	valLabel.Text = "…"
+	valLabel.Font = MONO
+	valLabel.TextSize = 13
+	valLabel.TextColor3 = THEME.textCode
+	valLabel.TextXAlignment = Enum.TextXAlignment.Right
+	valLabel.Parent = header
+
+	local rowBlockBtn = Instance.new("TextButton")
+	rowBlockBtn.Size = UDim2.new(0, 44, 0, 22)
+	rowBlockBtn.Position = UDim2.new(1, -52, 0.5, -11)
+	rowBlockBtn.BackgroundColor3 = THEME.red
+	rowBlockBtn.BackgroundTransparency = 0.15
+	rowBlockBtn.Text = "BAN"
+	rowBlockBtn.Font = MONO
+	rowBlockBtn.TextSize = 11
+	rowBlockBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	rowBlockBtn.ZIndex = 2
+	rowBlockBtn.AutoButtonColor = false
+	rowBlockBtn.Parent = header
+	do
+		local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0, 4) c.Parent = rowBlockBtn
+	end
+
+	rowBlockBtn.MouseEnter:Connect(function()
+		TweenService:Create(rowBlockBtn, TweenInfo.new(0.12), {
+			BackgroundColor3 = THEME.redHover, BackgroundTransparency = 0.05,
+		}):Play()
+	end)
+	rowBlockBtn.MouseLeave:Connect(function()
+		TweenService:Create(rowBlockBtn, TweenInfo.new(0.12), {
+			BackgroundColor3 = THEME.red, BackgroundTransparency = 0.15,
+		}):Play()
+	end)
+
+	rowBlockBtn.MouseButton1Click:Connect(function()
+		print("[mm2run/block-row] click received for " .. player.Name)
+		rowBlockBtn.Text = "…"
+		task.spawn(function()
+			local ok, err = pcall(SilentBlockPlayer, player)
+			if not ok then
+				warn("[mm2run/block-row] SilentBlockPlayer errored: " .. tostring(err))
+				rowBlockBtn.Text = "err"
+				rowBlockBtn.BackgroundColor3 = Color3.fromRGB(160, 60, 60)
+			else
+				rowBlockBtn.Text = "OK"
+				rowBlockBtn.BackgroundColor3 = Color3.fromRGB(60, 70, 90)
+			end
+		end)
+	end)
+
+	local row = {
+		player = player,
+		container = container,
+		header = header,
+		nameLabel = nameLabel,
+		valLabel = valLabel,
+		rowBlockBtn = rowBlockBtn,
+		inv = nil,
+		total = -1,
+	}
+
+	header.MouseButton1Click:Connect(function()
+		TradeTable.Player2.Player = player.Name
+		PartnerUserBox.Text = player.Name
+		setActiveTab("Control")
+	end)
+
+	return row
+end
+
+local function sortAndReflowPlayers()
+	local rows = {}
+	for _, r in pairs(playerRows) do table.insert(rows, r) end
+	table.sort(rows, function(a, b) return a.total > b.total end)
+	for i, r in ipairs(rows) do
+		r.container.LayoutOrder = i
+		local rank = (r.total > 0) and ("#" .. i .. " ") or ""
+		r.nameLabel.Text = "◈ " .. rank .. r.player.Name
+	end
+end
+
+local function updatePlayerValue(row)
+	row.valLabel.Text = "scan…"
+	row.valLabel.TextColor3 = THEME.textMuted
+
+	print(("[mm2run] === Fetching %s's inventory ==="):format(row.player.Name))
+
+	local okFetch, invOrErr = pcall(FetchPlayerInventory, row.player)
+	if not okFetch then
+		warn("[mm2run] FetchPlayerInventory ERRORED for " .. row.player.Name .. ": " .. tostring(invOrErr))
+		row.inv = nil
+		row.total = -1
+		row.priced = {}
+		row.valLabel.Text = "err"
+		row.valLabel.TextColor3 = THEME.red
+		return
+	end
+	row.inv = invOrErr
+
+	if not row.inv then
+		print(("[mm2run] %s: remote returned no inventory (Roblox blocked the call?)"):format(row.player.Name))
+		row.total = -1
+		row.priced = {}
+		row.valLabel.Text = "?"
+		row.valLabel.TextColor3 = Color3.fromRGB(200, 150, 100)
+		return
+	end
+
+	row.valLabel.Text = "calc…"
+
+	local okCalc, total, priced = pcall(CalculateInventoryValue, row.inv, row.player.Name)
+	if not okCalc then
+		warn("[mm2run] CalculateInventoryValue ERRORED for " .. row.player.Name .. ": " .. tostring(total))
+		row.valLabel.Text = "err"
+		row.valLabel.TextColor3 = THEME.red
+		row.total = -1
+		return
+	end
+
+	row.total = total
+	row.priced = priced
+	row.valLabel.Text = FormatValue(total)
+	row.valLabel.TextColor3 = (total > 0) and THEME.textCode or Color3.fromRGB(160, 170, 200)
+end
+
+function RefreshPlayerValues()
+	if playersStatusLabel then
+		playersStatusLabel.Text = "> scanning network…"
+		playersStatusLabel.TextColor3 = THEME.cyanSoft
+	end
+	local pending = 0
+	for _ in pairs(playerRows) do pending = pending + 1 end
+	for _, row in pairs(playerRows) do
+		task.spawn(function()
+			updatePlayerValue(row)
+			sortAndReflowPlayers()
+			pending = pending - 1
+			if pending <= 0 and playersStatusLabel then
+				playersStatusLabel.Text = "> net scan :: ready"
+				playersStatusLabel.TextColor3 = THEME.green
+			end
+		end)
+	end
+end
+
+playersRefreshBtn.MouseButton1Click:Connect(function()
+	RefreshPlayerValues()
+end)
+
+local function UpdatePlayers()
+	destroyAllRows()
+	for _, player in pairs(game.Players:GetPlayers()) do
+		if player ~= game.Players.LocalPlayer then
+			local row = createPlayerRow(player)
+			playerRows[player.Name] = row
+			task.spawn(function()
+				updatePlayerValue(row)
+				sortAndReflowPlayers()
+			end)
+		end
+	end
+end
+
+task.defer(UpdatePlayers)
+game.Players.PlayerAdded:Connect(function() UpdatePlayers() end)
+game.Players.PlayerRemoving:Connect(function() UpdatePlayers() end)
+game.Players.ChildRemoved:Connect(function() UpdatePlayers() end)
